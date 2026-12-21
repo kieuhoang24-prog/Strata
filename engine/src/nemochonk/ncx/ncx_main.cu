@@ -686,13 +686,14 @@ struct Engine {
     cudaEvent_t ev_cp[2] = {}, ev_comp[2] = {};  // prefill pipeline: copy of group i+1 overlaps the compute of group i
     struct PoolPending { std::vector<std::vector<int>> by_e; std::vector<int> touched, grp, cpair, res_list, tmp_scratch; std::vector<ncx::NcxCpuExpertJob> cjobs; int base_g = 0; bool active = false; bool early = false; bool redo = false; } pp;
     std::unique_ptr<ncx::NcxCpuExpertPool> cpool;
-    // two-GPU expert parallelism (ncx_peer): peer_dev >= 0 splits the routed experts over device 0 and peer_dev
+    // multi-GPU expert parallelism (ncx_peer): peer_devs splits the routed experts over device 0 and the peers
     std::unique_ptr<ncx::PeerExperts> peer;
-    int peer_dev = -1;
+    std::vector<int> peer_devs;
     bool peer_staged = false, peer_pool = false;
     std::vector<uint8_t> peer_own1;
     int peer_expert_count = 0;
-    double peer_share0 = -1, vram_cap1_gib = 0;
+    double peer_share0 = -1;
+    std::vector<double> peer_vram_caps;
     void setup_experts_peer();
     bool ensure_kv_for(int tokens);
     void shrink_hot_pool_for_kv(size_t want_free);
@@ -1991,7 +1992,7 @@ void Engine::alloc_row_scratch(size_t T) {
 // Routed-expert storage: FULL (exact copy of Section 4 in VRAM) when the budget allows, else a POOL of uniform slots.
 // ---------------------------------------------------------------------------------------------
 void Engine::setup_experts() {
-    if (peer_dev >= 0) {
+    if (!peer_devs.empty()) {
         setup_experts_peer();
         if (!peer_pool) return;
     }
@@ -2010,6 +2011,9 @@ void Engine::setup_experts() {
         history_reserve = gdp_history_bytes(ngdp);
     }
     double base_reserve_gib = acfg.reserve_gib;
+    if (const char* pr = std::getenv("NCX_PRIMARY_RESERVE_MIB")) {
+        if (*pr) base_reserve_gib = std::max(0.0, std::atof(pr) / 1024.0);
+    }
 #if defined(_WIN32)
     // Issues #10420: Windows WDDM reserves ~0.85-1.2 GiB for desktop compositor / non-paging process budget.
     // Leaving only 0.375 GiB triggers 1.6 tok/s WDDM shared-memory paging on 8-16 GB cards unless the user passed an explicit reserve.
@@ -2437,7 +2441,7 @@ void Engine::setup_experts() {
     }
     // Auto-sized ordinary-pageable overflow tier: fills remaining free host RAM whenever pinned RAM stops short of local experts,
     // eliminating Windows ~15 GiB pin ceilings and 32 GB RAM SSD cliffs. NCX_PAGEABLE_RAM_GIB=0 disables; explicit value overrides.
-    const uint64_t n4_local = peer ? (n4 > peer->shard_bytes(1) ? n4 - peer->shard_bytes(1) : 0) : n4;
+    const uint64_t n4_local = peer ? (n4 > peer->peer_bytes_total() ? n4 - peer->peer_bytes_total() : 0) : n4;
     {
         double pageable_gib = 0.0;
         if (const char* v = std::getenv("NCX_PAGEABLE_RAM_GIB")) {
@@ -2640,9 +2644,12 @@ void Engine::setup_experts() {
         }
     }
     if (peer) {
-        std::fprintf(stderr, "[ncx] experts: PEER-POOL (%s), GPU%d %.2f GiB (%d experts) + GPU0 POOL %.2f GiB (%d hot + %d scratch%s) + pinned RAM %.2f GiB + pageable RAM %.2f GiB\n",
-                     peer->p2p() ? "P2P" : "host-staged", peer_dev, peer->shard_bytes(1) / 1073741824.0, peer_expert_count,
-                     pool_bytes / 1073741824.0, tier.nhot, tier.nscratch, pool_elastic ? ", elastic VMM" : "", tier.pin_bytes / 1073741824.0, tier.pageable_bytes / 1073741824.0);
+        std::fprintf(stderr, "[ncx] experts: PEER-POOL (%s),", peer->p2p() ? "P2P" : "host-staged");
+        for (int r = 1; r <= peer->n_peers(); ++r)
+            std::fprintf(stderr, " GPU%d %.2f GiB (%d experts) +", peer->dev(r), peer->shard_bytes(r) / 1073741824.0, peer->expert_count(r));
+        std::fprintf(stderr, " GPU0 POOL %.2f GiB (%d hot + %d scratch%s) + pinned RAM %.2f GiB + pageable RAM %.2f GiB\n",
+                     pool_bytes / 1073741824.0, tier.nhot, tier.nscratch, pool_elastic ? ", elastic VMM" : "",
+                     tier.pin_bytes / 1073741824.0, tier.pageable_bytes / 1073741824.0);
         return;
     }
     std::fprintf(stderr, "[ncx] experts: POOL %d exact-size hot slots + %d scratch x %.2f MiB (%.2f GiB VRAM%s), pinned RAM %.2f GiB, pageable RAM %.2f GiB, seeded %d hot experts in %.1fs\n", tier.nhot, tier.nscratch,
@@ -4679,11 +4686,33 @@ int main(int argc, char** argv) {
     bool info_kv = false;
     bool vision_gpu = false;
     int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0;
-    double vram_cap = 0, ram_gib_arg = -1, plan_total = 0, vram_cap1 = 0, peer_share0_arg = -1;
-    int peer_dev_arg = -1;
+    double vram_cap = 0, ram_gib_arg = -1, plan_total = 0, peer_share0_arg = -1;
+    std::vector<int> peer_devs_arg;
+    std::vector<double> peer_vram_caps_arg;
+    bool peer_auto_arg = false;
     bool peer_staged_arg = false;
     double cvec_scale_arg = 0.7;
     int cvec_first_arg = 0, cvec_last_arg = 1000000;
+    auto csv_ints = [](const std::string& s, std::vector<int>& out) {
+        size_t p = 0;
+        while (p <= s.size()) {
+            const size_t c = s.find(',', p);
+            const std::string t = s.substr(p, c == std::string::npos ? std::string::npos : c - p);
+            if (!t.empty()) out.push_back(std::atoi(t.c_str()));
+            if (c == std::string::npos) break;
+            p = c + 1;
+        }
+    };
+    auto csv_doubles = [](const std::string& s, std::vector<double>& out) {
+        size_t p = 0;
+        while (p <= s.size()) {
+            const size_t c = s.find(',', p);
+            const std::string t = s.substr(p, c == std::string::npos ? std::string::npos : c - p);
+            if (!t.empty()) out.push_back(std::atof(t.c_str()));
+            if (c == std::string::npos) break;
+            p = c + 1;
+        }
+    };
 #if !defined(STRATA_USE_HIP)
     const char* pool_env = std::getenv("NCX_PEER_POOL");
     bool peer_pool_arg = pool_env && std::strcmp(pool_env, "1") == 0;
@@ -4724,22 +4753,28 @@ int main(int argc, char** argv) {
         else if (a == "--no-mtp") no_mtp_arg = true;
         else if (a == "--no-look") no_look_arg = true;
         else if (a == "--no-pred") no_pred_arg = true;
-        else if (a == "--peer-device") peer_dev_arg = std::atoi(nx().c_str());
-        else if (a == "--peer-auto") peer_dev_arg = -2;
+        else if (a == "--peer-device") csv_ints(nx(), peer_devs_arg);
+        else if (a == "--peer-auto") peer_auto_arg = true;
 #if !defined(STRATA_USE_HIP)
         else if (a == "--peer-pool") peer_pool_arg = true;
 #endif
         else if (a == "--peer-staged") peer_staged_arg = true;
         else if (a == "--peer-share0") peer_share0_arg = std::atof(nx().c_str());
-        else if (a == "--vram-gib1") vram_cap1 = std::atof(nx().c_str());
+        else if (a == "--vram-gib1") { const double v = std::atof(nx().c_str()); if (peer_vram_caps_arg.empty()) peer_vram_caps_arg.push_back(v); else peer_vram_caps_arg[0] = v; }
+        else if (a == "--vram-gib-peers") csv_doubles(nx(), peer_vram_caps_arg);
         else if (a == "--cvec") cvec_file = nx();
         else if (a == "--cvec-scale") cvec_scale_arg = std::atof(nx().c_str());
         else if (a == "--cvec-layers") { cvec_first_arg = std::atoi(nx().c_str()); cvec_last_arg = std::atoi(nx().c_str()); }
     }
-    if (peer_dev_arg == -2) {  // --peer-auto: the next visible CUDA device (the primary is the first one CUDA lists = the fastest)
+    if (peer_auto_arg) {  // --peer-auto: every other visible CUDA device (up to kMaxPeers)
         int nd = 0;
         cudaGetDeviceCount(&nd);
-        peer_dev_arg = nd >= 2 ? 1 : -1;
+        for (int d = 1; d < nd && (int)peer_devs_arg.size() < ncx::kMaxPeers; ++d)
+            if (std::find(peer_devs_arg.begin(), peer_devs_arg.end(), d) == peer_devs_arg.end()) peer_devs_arg.push_back(d);
+    }
+    if ((int)peer_devs_arg.size() > ncx::kMaxPeers) {
+        std::fprintf(stderr, "ncx: at most %d --peer-device entries are supported\n", ncx::kMaxPeers);
+        return 1;
     }
     if (tmax <= 0) {
         ncx::ArchInfo ai0;
@@ -4785,13 +4820,13 @@ int main(int argc, char** argv) {
     }
 #endif
     e.vram_cap_gib = vram_cap;
-    e.peer_dev = (cmd == "plan" ? -1 : peer_dev_arg);
+    e.peer_devs = (cmd == "plan" ? std::vector<int>{} : peer_devs_arg);
     e.peer_staged = peer_staged_arg;
 #if !defined(STRATA_USE_HIP)
-    e.peer_pool = e.peer_dev >= 0 && peer_pool_arg;
+    e.peer_pool = !e.peer_devs.empty() && peer_pool_arg;
 #endif
     e.peer_share0 = peer_share0_arg;
-    e.vram_cap1_gib = vram_cap1;
+    e.peer_vram_caps = peer_vram_caps_arg;
     e.ram_gib = ram_gib_arg;
     e.want_golden = (cmd == "golden");
     if (cmd == "image" && (vision_pack.empty() || image_path.empty() || ids_file.empty())) {

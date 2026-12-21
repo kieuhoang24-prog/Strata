@@ -576,9 +576,7 @@ struct NcxGpuSampler {
         int cnt = 0;
         if (ensure_init()) {
             nc_argmax_f32(row_ptr, VOCAB, e.d_amax_id, e.d_amax_val, e.st);
-            const float offset = (top_p >= 1.0f && min_p > 0.f)
-                ? (temp * std::log(min_p) - 1e-4f)
-                : (min_p > 0.f ? std::min(temp * std::log(min_p) - 1e-4f, -16.0f * temp) : -16.0f * temp);
+            const float offset = min_p > 0.f ? (temp * std::log(min_p) - 1e-4f) : (-16.0f * temp);
             *h_cnt = 0;
             ncx::launch_filter_logits(row_ptr, VOCAB, e.d_amax_val, offset, d_cnt, d_cands, MAX_CAND, e.st,
                                       top_k, d_hist, d_cut);

@@ -37,16 +37,11 @@ namespace {
 static inline uint64_t align256(const Expert& x) { return (x.bytes + 255ull) & ~255ull; }
 static inline uint64_t align256_u(uint64_t b) { return (b + 255ull) & ~255ull; }
 
-// Same arithmetic and order as k_expert_combine (ncx_kernels.cu): acc = fma(y[k], w[k], acc) for k = 0..9, rounded to bf16;
-// the row of pair (t,k) comes from the peer landing buffer that owns the expert, from this card's rows otherwise.
-__device__ __forceinline__ const float* peer_src(const float* y0, const float* y1, const float* y2, const float* y3, uint8_t o) {
-    if (o == 1) return y1;
-    if (o == 2) return y2;
-    if (o == 3) return y3;
-    return y0;
-}
-__global__ void k_combine_peer(const float* __restrict__ y0, const float* __restrict__ y1, const float* __restrict__ y2,
-                               const float* __restrict__ y3, const int32_t* __restrict__ ids,
+// Each peer reduces the pairs of the experts it owns (in k order) into one weighted [T, 768] fp32 partial row;
+// the primary adds its own pairs (in k order) and the peers' partial sums, then rounds to bf16. This cuts the
+// host-staged return payload 10x versus copying every pair row back across PCIe.
+__global__ void k_combine_psum(const float* __restrict__ y0, const float* __restrict__ p1, const float* __restrict__ p2,
+                               const float* __restrict__ p3, const int32_t* __restrict__ ids,
                                const float* __restrict__ wts, const uint8_t* __restrict__ owner, int K10,
                                __nv_bfloat16* __restrict__ out) {
     const int t = blockIdx.x;
@@ -54,10 +49,25 @@ __global__ void k_combine_peer(const float* __restrict__ y0, const float* __rest
         float acc = 0.f;
         for (int k = 0; k < K10; ++k) {
             const size_t p = (size_t)t * K10 + k;
-            const float* src = peer_src(y0, y1, y2, y3, owner[ids[p]]);
-            acc = fmaf(src[p * 768 + j], wts[p], acc);
+            if (owner[ids[p]] == 0) acc = fmaf(y0[p * 768 + j], wts[p], acc);
         }
+        if (p1) acc += p1[(size_t)t * 768 + j];
+        if (p2) acc += p2[(size_t)t * 768 + j];
+        if (p3) acc += p3[(size_t)t * 768 + j];
         out[(size_t)t * 768 + j] = __float2bfloat16_rn(acc);
+    }
+}
+__global__ void k_peer_psum(float* __restrict__ psum, const float* __restrict__ y, const ExpDesc* __restrict__ tab,
+                            const int32_t* __restrict__ ids, const float* __restrict__ wts, int T) {
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    for (int j = threadIdx.x; j < 768; j += blockDim.x) {
+        float acc = 0.f;
+        for (int k = 0; k < 10; ++k) {
+            const size_t p = (size_t)t * 10 + k;
+            if (tab[ids[p]].base != nullptr) acc = fmaf(y[p * 768 + j], wts[p], acc);
+        }
+        psum[(size_t)t * 768 + j] = acc;
     }
 }
 
@@ -82,7 +92,8 @@ struct Mailbox {
     uint32_t out_flag; uint32_t pad1[31];   // written by the peer: call number whose rows are ready
     int32_t ids[8 * 10];
     uint16_t lat[8 * 768];
-    float y[8 * 10 * 768];
+    float wts[8 * 10];
+    float psum[8 * 768];
     unsigned long long dbg[64][8];  // NCX_PEER_TIME: globaltimer stamps per call (seq % 64), see the kernels below
 };
 __device__ __forceinline__ unsigned long long gtimer() {
@@ -109,12 +120,13 @@ __device__ __forceinline__ void st_rel(uint32_t* p, uint32_t v) {
     asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
 #endif
 }
-// primary: publish ids + latent of this call
-__global__ void k_pm_send(Mailbox* mb, const uint32_t* c0, const int32_t* ids, const uint16_t* lat, int T) {
+// primary: publish ids + routing weights + latent of this call
+__global__ void k_pm_send(Mailbox* mb, const uint32_t* c0, const int32_t* ids, const uint16_t* lat, const float* wts, int T) {
     volatile int32_t* mi = mb->ids;
     volatile uint16_t* ml = mb->lat;
+    volatile float* mw = mb->wts;
     const unsigned long long t0 = gtimer();
-    for (int i = threadIdx.x; i < T * 10; i += blockDim.x) mi[i] = ids[i];
+    for (int i = threadIdx.x; i < T * 10; i += blockDim.x) { mi[i] = ids[i]; mw[i] = wts[i]; }
     for (int i = threadIdx.x; i < T * 768; i += blockDim.x) ml[i] = lat[i];
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -126,7 +138,7 @@ __global__ void k_pm_send(Mailbox* mb, const uint32_t* c0, const int32_t* ids, c
     }
 }
 // peer: wait for the inputs of this call and copy them to local buffers
-__global__ void k_pm_recv(Mailbox* mb, const uint32_t* c1, int32_t* ids, uint16_t* lat, int T) {
+__global__ void k_pm_recv(Mailbox* mb, const uint32_t* c1, int32_t* ids, uint16_t* lat, float* wts, int T) {
     __shared__ uint32_t want;
     if (threadIdx.x == 0) {
         want = *c1 + 1;
@@ -138,17 +150,25 @@ __global__ void k_pm_recv(Mailbox* mb, const uint32_t* c1, int32_t* ids, uint16_
     __syncthreads();
     const volatile int32_t* mi = mb->ids;
     const volatile uint16_t* ml = mb->lat;
-    for (int i = threadIdx.x; i < T * 10; i += blockDim.x) ids[i] = mi[i];
+    const volatile float* mw = mb->wts;
+    for (int i = threadIdx.x; i < T * 10; i += blockDim.x) { ids[i] = mi[i]; wts[i] = mw[i]; }
     for (int i = threadIdx.x; i < T * 768; i += blockDim.x) lat[i] = ml[i];
     __syncthreads();
     if (threadIdx.x == 0) mb->dbg[want & 63][6] = gtimer();
 }
-// peer: publish the rows of the pairs it owns, then the flag; advance the call counter
-__global__ void k_pm_store(Mailbox* mb, uint32_t* c1, const ExpDesc* tab, const int32_t* ids, const float* y, int T) {
-    volatile float* my = mb->y;
-    for (int p = 0; p < T * 10; ++p) {
-        if (tab[ids[p]].base == nullptr) continue;
-        for (int j = threadIdx.x; j < 768; j += blockDim.x) my[(size_t)p * 768 + j] = y[(size_t)p * 768 + j];
+// peer: reduce the weighted rows of the pairs it owns into [T, 768], publish, then advance the call counter
+__global__ void k_pm_store(Mailbox* mb, uint32_t* c1, const ExpDesc* tab, const int32_t* ids, const float* wts,
+                           const float* y, int T) {
+    volatile float* mp = mb->psum;
+    for (int j = threadIdx.x; j < 768; j += blockDim.x) {
+        for (int t = 0; t < T; ++t) {
+            float acc = 0.f;
+            for (int k = 0; k < 10; ++k) {
+                const size_t p = (size_t)t * 10 + k;
+                if (tab[ids[p]].base != nullptr) acc = fmaf(y[p * 768 + j], wts[p], acc);
+            }
+            mp[(size_t)t * 768 + j] = acc;
+        }
     }
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -159,7 +179,7 @@ __global__ void k_pm_store(Mailbox* mb, uint32_t* c1, const ExpDesc* tab, const 
         *c1 = w;
     }
 }
-// primary: wait for every peer's rows of this call, combine in k order exactly like k_expert_combine
+// primary: wait for every peer's partial sums of this call, add them to the primary-owned pairs in k order
 __global__ void k_pm_combine(Mailbox* m1, Mailbox* m2, Mailbox* m3, const uint32_t* c0, const float* __restrict__ y0,
                              const int32_t* __restrict__ ids, const float* __restrict__ wts, const uint8_t* __restrict__ owner,
                              int K10, __nv_bfloat16* __restrict__ out) {
@@ -178,14 +198,11 @@ __global__ void k_pm_combine(Mailbox* m1, Mailbox* m2, Mailbox* m3, const uint32
         float acc = 0.f;
         for (int k = 0; k < K10; ++k) {
             const size_t p = (size_t)t * K10 + k;
-            const uint8_t o = owner[ids[p]];
-            float v;
-            if (o == 1) v = ((const volatile float*)m1->y)[p * 768 + j];
-            else if (o == 2) v = ((const volatile float*)m2->y)[p * 768 + j];
-            else if (o == 3) v = ((const volatile float*)m3->y)[p * 768 + j];
-            else v = y0[p * 768 + j];
-            acc = fmaf(v, wts[p], acc);
+            if (owner[ids[p]] == 0) acc = fmaf(y0[p * 768 + j], wts[p], acc);
         }
+        if (m1) acc += ((const volatile float*)m1->psum)[(size_t)t * 768 + j];
+        if (m2) acc += ((const volatile float*)m2->psum)[(size_t)t * 768 + j];
+        if (m3) acc += ((const volatile float*)m3->psum)[(size_t)t * 768 + j];
         out[(size_t)t * 768 + j] = __float2bfloat16_rn(acc);
     }
 }
@@ -404,6 +421,8 @@ void PeerExperts::release() {
             if (p.d_tab) { cudaFree(p.d_tab); p.d_tab = nullptr; }
             if (p.d_e8p) { cudaFree(p.d_e8p); p.d_e8p = nullptr; }
             if (p.d_ids) { cudaFree(p.d_ids); p.d_ids = nullptr; }
+            if (p.d_wts) { cudaFree(p.d_wts); p.d_wts = nullptr; }
+            if (p.d_psum) { cudaFree(p.d_psum); p.d_psum = nullptr; }
             if (p.d_lat) { cudaFree(p.d_lat); p.d_lat = nullptr; }
             if (p.xs.zp) { cudaFree(p.xs.zp); p.xs.zp = nullptr; }
             if (p.xs.zh) { cudaFree(p.xs.zh); p.xs.zh = nullptr; }
@@ -442,8 +461,10 @@ bool PeerExperts::init(const Pack& pack, int dev0, const std::vector<int>& dev_p
     peers_.resize((size_t)n_peers_);
     for (int r = 0; r < n_peers_; ++r) peers_[(size_t)r].dev = dev_peers[(size_t)r];
     sz_ids_ = (size_t)tmax * 10 * 4;
+    sz_wts_ = (size_t)tmax * 10 * 4;
     sz_lat_ = (size_t)tmax * 768 * 2;
     sz_y_ = (size_t)tmax * 10 * 768 * 4;
+    sz_psum_ = (size_t)tmax * 768 * 4;
     for (auto& p : peers_) {
         int c01 = 0, c10 = 0;
         PCK(cudaDeviceCanAccessPeer(&c01, dev0, p.dev));
@@ -470,7 +491,9 @@ bool PeerExperts::init(const Pack& pack, int dev0, const std::vector<int>& dev_p
         PCK(cudaMalloc(&p.d_e8p, 2048));
         PCK(cudaMemcpy(p.d_e8p, pack.e8p, 2048, cudaMemcpyHostToDevice));
         PCK(cudaMalloc(&p.d_ids, sz_ids_));
+        PCK(cudaMalloc(&p.d_wts, sz_wts_));
         PCK(cudaMalloc(&p.d_lat, sz_lat_));
+        PCK(cudaMalloc(&p.d_psum, sz_psum_));
         PCK(cudaMalloc(&p.xs.zp, (size_t)tmax * 768 * 4));
         PCK(cudaMalloc(&p.xs.zh, (size_t)tmax * 768 * 4));
         PCK(cudaMalloc(&p.xs.h, (size_t)tmax * 10 * 4096 * 4));
@@ -487,14 +510,14 @@ bool PeerExperts::init(const Pack& pack, int dev0, const std::vector<int>& dev_p
         PCK(cudaStreamCreateWithFlags(&p.s0c, cudaStreamNonBlocking));
         PCK(cudaEventCreateWithFlags(&p.ev_yp, cudaEventDisableTiming));
         PCK(cudaEventCreateWithFlags(&p.ev_in, cudaEventDisableTiming));
-        PCK(cudaMalloc(&p.d_yp, sz_y_));
+        PCK(cudaMalloc(&p.d_yp, sz_psum_));
         if (!p.p2p) {
-            PCK(cudaHostAlloc((void**)&p.h_disp, sz_ids_ + sz_lat_, cudaHostAllocPortable));
-            PCK(cudaHostAlloc((void**)&p.h_ret, sz_y_, cudaHostAllocPortable));
+            PCK(cudaHostAlloc((void**)&p.h_disp, sz_ids_ + sz_wts_ + sz_lat_, cudaHostAllocPortable));
+            PCK(cudaHostAlloc((void**)&p.h_ret, sz_psum_, cudaHostAllocPortable));
         }
     }
     direct_ = !pool;
-    if (const char* v = std::getenv("NCX_PEER_DIRECT")) if (!std::atoi(v)) direct_ = false;
+    if (const char* v = std::getenv("NCX_PEER_DIRECT")) direct_ = std::atoi(v) != 0;
     if (tmax < kDirectMaxT) direct_ = false;
     timing_ = std::getenv("NCX_PEER_TIME") != nullptr;
     if (direct_) {
@@ -566,13 +589,13 @@ void PeerExperts::begin_token(int T, float clamp) {
             cudaGraph_t gr = nullptr;
             PCK_FATAL(cudaStreamBeginCapture(p.s, cudaStreamCaptureModeThreadLocal));
             for (int slot = 0; slot < n_moe_; ++slot) {
-                k_pm_recv<<<1, 256, 0, p.s>>>(mb_dev, p.d_c, p.d_ids, (uint16_t*)p.d_lat, T);
+                k_pm_recv<<<1, 256, 0, p.s>>>(mb_dev, p.d_c, p.d_ids, (uint16_t*)p.d_lat, p.d_wts, T);
                 launch_expert_prep(p.d_lat, T, p.xs, p.s);
                 { auto pr_ = g_probe; g_probe = nullptr;
                   set_expert_rows(T);
                   launch_expert_pairs(p.d_tab + (size_t)slot * n_exp_, p.d_ids, nullptr, T * 10, 10, clamp, p.d_e8p, p.xs, p.s);
                   g_probe = pr_; }
-                k_pm_store<<<1, 256, 0, p.s>>>(mb_dev, p.d_c, p.d_tab + (size_t)slot * n_exp_, p.d_ids, p.xs.y, T);
+                k_pm_store<<<1, 256, 0, p.s>>>(mb_dev, p.d_c, p.d_tab + (size_t)slot * n_exp_, p.d_ids, p.d_wts, p.xs.y, T);
             }
             PCK_FATAL(cudaStreamEndCapture(p.s, &gr));
             PCK_FATAL(cudaGraphInstantiate(&ge, gr, 0));
@@ -706,14 +729,15 @@ bool PeerExperts::upload(const Pack& pack, const PeerPlan& plan, int first_rank,
     return true;
 }
 
-void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0) {
-    const size_t nid = (size_t)T * 10 * 4, nlat = (size_t)T * 768 * 2, ny = (size_t)T * 10 * 768 * 4;
+void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0,
+                           const float* d_wts0) {
+    const size_t nid = (size_t)T * 10 * 4, nlat = (size_t)T * 768 * 2, ny = (size_t)T * 768 * 4;
     if (use_direct(T)) {
         for (int r = 0; r < n_peers_; ++r) {
             Peer& p = peers_[(size_t)r];
             Mailbox* mb0 = nullptr;
             PCK_FATAL(cudaHostGetDevicePointer((void**)&mb0, p.mb, 0));
-            k_pm_send<<<1, 256, 0, st0>>>(mb0, d_c0_, d_ids0, (const uint16_t*)d_lat0, T);
+            k_pm_send<<<1, 256, 0, st0>>>(mb0, d_c0_, d_ids0, (const uint16_t*)d_lat0, d_wts0, T);
         }
         return;
     }
@@ -721,7 +745,8 @@ void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const __nv_bf
         Peer& p = peers_[(size_t)r];
         if (!p.p2p) {
             PCK_FATAL(cudaMemcpyAsync(p.h_disp, d_ids0, nid, cudaMemcpyDeviceToHost, st0));
-            PCK_FATAL(cudaMemcpyAsync(p.h_disp + sz_ids_, d_lat0, nlat, cudaMemcpyDeviceToHost, st0));
+            PCK_FATAL(cudaMemcpyAsync(p.h_disp + sz_ids_, d_wts0, nid, cudaMemcpyDeviceToHost, st0));
+            PCK_FATAL(cudaMemcpyAsync(p.h_disp + sz_ids_ + sz_wts_, d_lat0, nlat, cudaMemcpyDeviceToHost, st0));
         }
         PCK_FATAL(cudaEventRecord(p.ev_in, st0));
         PCK_FATAL(cudaSetDevice(p.dev));
@@ -729,21 +754,24 @@ void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const __nv_bf
         if (merge_recorded_) PCK_FATAL(cudaStreamWaitEvent(p.s, ev_merge_, 0));
         if (p.p2p) {
             PCK_FATAL(cudaMemcpyPeerAsync(p.d_ids, p.dev, d_ids0, dev0_, nid, p.s));
+            PCK_FATAL(cudaMemcpyPeerAsync(p.d_wts, p.dev, d_wts0, dev0_, nid, p.s));
             PCK_FATAL(cudaMemcpyPeerAsync(p.d_lat, p.dev, d_lat0, dev0_, nlat, p.s));
         } else {
             PCK_FATAL(cudaMemcpyAsync(p.d_ids, p.h_disp, nid, cudaMemcpyHostToDevice, p.s));
-            PCK_FATAL(cudaMemcpyAsync(p.d_lat, p.h_disp + sz_ids_, nlat, cudaMemcpyHostToDevice, p.s));
+            PCK_FATAL(cudaMemcpyAsync(p.d_wts, p.h_disp + sz_ids_, nid, cudaMemcpyHostToDevice, p.s));
+            PCK_FATAL(cudaMemcpyAsync(p.d_lat, p.h_disp + sz_ids_ + sz_wts_, nlat, cudaMemcpyHostToDevice, p.s));
         }
         launch_expert_prep(p.d_lat, T, p.xs, p.s);
         { auto pr_ = g_probe; g_probe = nullptr;
           set_expert_rows(T);
           launch_expert_pairs(p.d_tab + (size_t)slot * n_exp_, p.d_ids, nullptr, T * 10, 10, clamp, p.d_e8p, p.xs, p.s);
           g_probe = pr_; }
+        k_peer_psum<<<T, 256, 0, p.s>>>(p.d_psum, p.xs.y, p.d_tab + (size_t)slot * n_exp_, p.d_ids, p.d_wts, T);
         if (p.p2p) {
-            PCK_FATAL(cudaMemcpyPeerAsync(p.d_yp, dev0_, p.xs.y, p.dev, ny, p.s));
+            PCK_FATAL(cudaMemcpyPeerAsync(p.d_yp, dev0_, p.d_psum, p.dev, ny, p.s));
         } else {
             if (merge_recorded_) PCK_FATAL(cudaStreamWaitEvent(p.s, p.ev_yp, 0));
-            PCK_FATAL(cudaMemcpyAsync(p.h_ret, p.xs.y, ny, cudaMemcpyDeviceToHost, p.s));
+            PCK_FATAL(cudaMemcpyAsync(p.h_ret, p.d_psum, ny, cudaMemcpyDeviceToHost, p.s));
         }
         PCK_FATAL(cudaEventRecord(p.ev_out, p.s));
         PCK_FATAL(cudaSetDevice(dev0_));
@@ -790,7 +818,7 @@ void PeerExperts::finish(int slot, int T, const int32_t* d_ids0, const float* d_
     const float* y1 = n_peers_ >= 1 ? peers_[0].d_yp : nullptr;
     const float* y2 = n_peers_ >= 2 ? peers_[1].d_yp : nullptr;
     const float* y3 = n_peers_ >= 3 ? peers_[2].d_yp : nullptr;
-    k_combine_peer<<<T, 256, 0, st0>>>(xs0.y, y1, y2, y3, d_ids0, d_wts0, d_own_ + (size_t)slot * n_exp_, 10, d_z_out);
+    k_combine_psum<<<T, 256, 0, st0>>>(xs0.y, y1, y2, y3, d_ids0, d_wts0, d_own_ + (size_t)slot * n_exp_, 10, d_z_out);
     PCK_FATAL(cudaEventRecord(ev_merge_, st0));
     merge_recorded_ = true;
 }

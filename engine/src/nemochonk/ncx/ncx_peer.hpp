@@ -77,8 +77,9 @@ public:
     double peer_wait_ms() const { return 0; }
 
     // ---- per MoE layer (all calls are asynchronous) ----
-    // 1) on st0 after router + down projection: send ids and latent to every peer and start their expert kernels.
-    void dispatch(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0);
+    // 1) on st0 after router + down projection: send ids, routing weights and latent to every peer and start their expert kernels.
+    void dispatch(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0,
+                  const float* d_wts0 = nullptr);
     // 2) on st0: this card's own pairs (the engine passes its scratch / e8p table)
     void run_local(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, const uint8_t* d_e8p0,
                    ExpertScratch& xs0, cudaStream_t st0);
@@ -108,12 +109,14 @@ private:
         ExpDesc* d_tab = nullptr;
         uint8_t* d_e8p = nullptr;
         int32_t* d_ids = nullptr;
+        float* d_wts = nullptr;
         __nv_bfloat16* d_lat = nullptr;
+        float* d_psum = nullptr;      // [T, 768] weighted partial sums of the pairs this peer owns
         ExpertScratch xs;
-        float* d_yp = nullptr;        // primary landing buffer for this peer
+        float* d_yp = nullptr;        // primary landing buffer for this peer's partial sums
         cudaStream_t s0c = nullptr;   // primary copy stream (staged return path)
-        uint8_t* h_disp = nullptr;    // [T*10 ids | T*768 bf16] pinned staging
-        float* h_ret = nullptr;       // [T*10, 768] pinned staging
+        uint8_t* h_disp = nullptr;    // [T*10 ids | T*10 wts | T*768 bf16] pinned staging
+        float* h_ret = nullptr;       // [T, 768] pinned partial-sum staging
         void* mb = nullptr;           // Mailbox in pinned host memory (this peer's)
         uint32_t* d_c = nullptr;      // per-peer call counter
         void* gexec[kDirectMaxT + 1] = {};
@@ -133,7 +136,7 @@ private:
     cudaEvent_t ev_merge_ = nullptr;
     bool merge_recorded_ = false;
     bool direct_ = true, timing_ = false, inited_ = false;
-    size_t sz_ids_ = 0, sz_lat_ = 0, sz_y_ = 0;
+    size_t sz_ids_ = 0, sz_wts_ = 0, sz_lat_ = 0, sz_y_ = 0, sz_psum_ = 0;
 };
 
 }  // namespace ncx

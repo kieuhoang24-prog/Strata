@@ -480,16 +480,32 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16(
             const int tl = i / 3;
             const int u = i - tl * 3;
             float v = s_beta[i] * bf2f_u(fused[(size_t)(t0 + tl) * FUSED_STRIDE + V_OFF + (h * 3 + u) * 64 + dv]);
-            for (int j = 0; j < i; ++j) v = fmaf(-sG[i][j], sh.sW[j][dv], v);
+            float a0 = v, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+            int j = 0;
+            for (; j + 3 < i; j += 4) {
+                a0 = fmaf(-sG[i][j], sh.sW[j][dv], a0);
+                a1 = fmaf(-sG[i][j + 1], sh.sW[j + 1][dv], a1);
+                a2 = fmaf(-sG[i][j + 2], sh.sW[j + 2][dv], a2);
+                a3 = fmaf(-sG[i][j + 3], sh.sW[j + 3][dv], a3);
+            }
+            for (; j < i; ++j) a0 = fmaf(-sG[i][j], sh.sW[j][dv], a0);
+            v = (a0 + a1) + (a2 + a3);
             sh.sW[i][dv] = v;
             ws_U0[i * 64 + dv] = f2bf_u(v);
         }
         for (int i = mc; i < 48; ++i) ws_U0[i * 64 + dv] = f2bf_u(0.f);
         for (int q = 0; q < tc; ++q) {
-            float o = 0.f;
+            float o0 = 0.f, o1 = 0.f, o2 = 0.f, o3 = 0.f;
             const int jend = 3 * (q + 1);
-            for (int j = 0; j < jend; ++j) o = fmaf(sG[48 + q][j], sh.sW[j][dv], o);
-            ws_O0[q * 64 + dv] = f2bf_u(o);
+            int j = 0;
+            for (; j + 3 < jend; j += 4) {
+                o0 = fmaf(sG[48 + q][j], sh.sW[j][dv], o0);
+                o1 = fmaf(sG[48 + q][j + 1], sh.sW[j + 1][dv], o1);
+                o2 = fmaf(sG[48 + q][j + 2], sh.sW[j + 2][dv], o2);
+                o3 = fmaf(sG[48 + q][j + 3], sh.sW[j + 3][dv], o3);
+            }
+            for (; j < jend; ++j) o0 = fmaf(sG[48 + q][j], sh.sW[j][dv], o0);
+            ws_O0[q * 64 + dv] = f2bf_u((o0 + o1) + (o2 + o3));
         }
     }
     __syncthreads();
@@ -502,16 +518,33 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16(
             const int u = i - tl * 3;
             const float kn = bf2f_u(fused[(size_t)(t0 + tl) * FUSED_STRIDE + K_OFF + (h * 3 + u) * 128 + dk]) * s_kinv[i];
             float w = s_beta[i] * s_gp[tl] * kn;
-            for (int j = 0; j < i; ++j) w = fmaf(-sG[i][j], sh.sW[j][dk], w);
+            float a0 = w, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+            int j = 0;
+            for (; j + 3 < i; j += 4) {
+                a0 = fmaf(-sG[i][j], sh.sW[j][dk], a0);
+                a1 = fmaf(-sG[i][j + 1], sh.sW[j + 1][dk], a1);
+                a2 = fmaf(-sG[i][j + 2], sh.sW[j + 2][dk], a2);
+                a3 = fmaf(-sG[i][j + 3], sh.sW[j + 3][dk], a3);
+            }
+            for (; j < i; ++j) a0 = fmaf(-sG[i][j], sh.sW[j][dk], a0);
+            w = (a0 + a1) + (a2 + a3);
             sh.sW[i][dk] = w;
             ws_W[i * 128 + dk] = f2bf_u(w);
         }
         for (int i = mc; i < 48; ++i) ws_W[i * 128 + dk] = f2bf_u(0.f);
         for (int q = 0; q < tc; ++q) {
             float qe = s_gp[q] * bf2f_u(sQ_save[q][dk]);
+            const float b0 = qe; float q1 = 0.f, q2 = 0.f, q3 = 0.f;
             const int jend = 3 * (q + 1);
-            for (int j = 0; j < jend; ++j) qe = fmaf(-sG[48 + q][j], sh.sW[j][dk], qe);
-            ws_Qeff[q * 128 + dk] = f2bf_u(qe);
+            int j = 0;
+            for (; j + 3 < jend; j += 4) {
+                qe = fmaf(-sG[48 + q][j], sh.sW[j][dk], qe);
+                q1 = fmaf(-sG[48 + q][j + 1], sh.sW[j + 1][dk], q1);
+                q2 = fmaf(-sG[48 + q][j + 2], sh.sW[j + 2][dk], q2);
+                q3 = fmaf(-sG[48 + q][j + 3], sh.sW[j + 3][dk], q3);
+            }
+            for (; j < jend; ++j) qe = fmaf(-sG[48 + q][j], sh.sW[j][dk], qe);
+            ws_Qeff[q * 128 + dk] = f2bf_u((qe + q1) + (q2 + q3));
         }
         for (int q = tc; q < 16; ++q) ws_Qeff[q * 128 + dk] = f2bf_u(0.f);
     }
@@ -1035,8 +1068,12 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
         }
         g_gdp_halo_cap[dev] = cap;
     }
+    static const bool gdp_time = std::getenv("NCX_GDP_TIME") != nullptr;
+    cudaEvent_t gte[5] = {};
+    if (gdp_time) { for (int i = 0; i < 5; ++i) cudaEventCreate(&gte[i]); cudaEventRecord(gte[0], st); }
     k_gdp_save_halos<<<(QKV_C + 255) / 256, 256, 0, st>>>(d_fused, T, n_tiles, q_conv, k_conv, v_conv, g_gdp_halo[dev]);
     k_gdp_conv1d_silu_tiled_inplace<<<dim3((QKV_C + 127) / 128, n_tiles), 128, 0, st>>>(d_fused, conv_w, g_gdp_halo[dev], T);
+    if (gdp_time) cudaEventRecord(gte[1], st);
     static const int scan_mode = std::getenv("NCX_GDP_SCAN") ? std::atoi(std::getenv("NCX_GDP_SCAN")) : 0;
 #if !defined(STRATA_USE_HIP)
     static int s_sm_major[16] = {};
@@ -1053,7 +1090,9 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
             const int sc = std::min(max_sub_ch, n_chunks - ch0);
             const int t_base = ch0 * 16;
             k_gdp_wy_prep_c16<<<dim3(sc, H), 128, 0, st>>>(d_fused, A_log, dt_bias, reinterpret_cast<uint8_t*>(wy_ws), t_base, T, H, decay_lower_bound);
+            if (gdp_time) cudaEventRecord(gte[2], st);
             k_gdp_wy_scan_c16<<<dim3(H, 8), 128, 0, st>>>(reinterpret_cast<const uint8_t*>(wy_ws), ssm, d_o, t_base, T, sc, H);
+            if (gdp_time) cudaEventRecord(gte[3], st);
         }
     } else if ((scan_mode == 0 || scan_mode == 3) && s_sm_major[dev] >= 8) {
         k_gdp_scan_tc<<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
@@ -1068,6 +1107,25 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
     }
     const int total_heads = T * H;
     k_gdp_onorm_gated_strided<<<(total_heads + 3) / 4, 128, 0, st>>>(d_o, d_fused, o_norm_w, d_onorm, total_heads, H, eps);
+    if (gdp_time) {
+        cudaEventRecord(gte[4], st);
+        cudaEventSynchronize(gte[4]);
+        float ms[4] = {0, 0, 0, 0};
+        cudaEventElapsedTime(&ms[0], gte[0], gte[1]);
+        cudaEventElapsedTime(&ms[1], gte[1], gte[2]);
+        cudaEventElapsedTime(&ms[2], gte[2], gte[3]);
+        cudaEventElapsedTime(&ms[3], gte[3], gte[4]);
+        static double acc[4] = {0, 0, 0, 0};
+        static long cnt = 0;
+        for (int i = 0; i < 4; ++i) acc[i] += ms[i];
+        if (++cnt % 32 == 0) {
+            std::fprintf(stderr, "[gdptime] %ld calls avg: conv %.3f ms, prep %.3f ms, scan %.3f ms, onorm %.3f ms (T=%d)\n",
+                         cnt, acc[0] / cnt, acc[1] / cnt, acc[2] / cnt, acc[3] / cnt, T);
+            for (int i = 0; i < 4; ++i) acc[i] = 0;
+            cnt = 0;
+        }
+        for (int i = 0; i < 5; ++i) cudaEventDestroy(gte[i]);
+    }
 }
 
 // Fast-math helpers matching nemochonk_core's --use_fast_math PTX for bit-exact verify/commit parity with T=1 decode.

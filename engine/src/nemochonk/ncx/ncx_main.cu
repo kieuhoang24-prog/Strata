@@ -637,6 +637,8 @@ struct Engine {
         const int t = ((std::max(Tmax, 1) + 31) / 32) * 32;
         return std::max(64, std::min(t, ((cap + 31) / 32) * 32));
     }
+    // The fast C=16 WY path needs only 36,880 B per (16 tokens, head), ~5x less than the legacy GdpWyBlock layout.
+    size_t gdp_wy_alloc_bytes() const { return (size_t)((wy_sub() + 15) / 16) * (size_t)GDP_HEADS * 36880u; }
     size_t gdp_wy_bytes = 0;
     bf16 *d_dsa_q = nullptr, *d_dsa_k = nullptr, *d_dsa_v = nullptr, *d_dsa_o = nullptr, *d_idx_qin = nullptr, *d_idx_q = nullptr,
          *d_idx_k = nullptr, *d_idx_kn = nullptr, *d_idx_w = nullptr;
@@ -1322,7 +1324,7 @@ struct Engine {
                               T * (H + IDX_HEADS * IDX_HD + IDX_HD + IDX_HD + IDX_HEADS) * 2 + T * DSA_TOPK * 4 +
                               split * ATT_HEADS * ATT_HD * 4 + split * ATT_HEADS * 2 * 4;
         sc += std::max(gdp_sc, dsa_sc);              // GDP and DSA scratch aliased
-        if (acfg.gdp_wy) sc += (double)nc_gdp_wy_workspace_bytes(wy_sub(), GDP_HEADS);
+        if (acfg.gdp_wy) sc += (double)gdp_wy_alloc_bytes();
         sc += (double)std::min(Tmax, idx_tile()) * max_ctx * 4 + (2052.0 + max_ctx) * 4;
         sc += T * NEXP * 4 + T * TOPK * 8 + T * LAT * 2 * 3 + T * LAT * 4 * 2 + T * TOPK * IDIM * 4 + T * TOPK * LAT * 4 + T * TOPK * (8192 + 32 * 4);
         sc += T * H * 2;                              // final_h
@@ -1779,7 +1781,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     }
     Tcap = Tmax;
     if (acfg.gdp_wy) {
-        gdp_wy_bytes = nc_gdp_wy_workspace_bytes(wy_sub(), GDP_HEADS);
+        gdp_wy_bytes = gdp_wy_alloc_bytes();
         CK(cudaMalloc(&d_gdp_wy, gdp_wy_bytes));
     } else {
         gdp_wy_bytes = 0;

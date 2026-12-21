@@ -359,9 +359,7 @@ static int ncx_sample_gpu(Engine& e, std::vector<float>& row, float temp, float 
     }
     if (init_ok) {
         nc_argmax_f32(e.d_logits, VOCAB, e.d_amax_id, e.d_amax_val, e.st);
-        const float offset = (top_p >= 1.0f && min_p > 0.f)
-            ? (temp * std::log(min_p) - 1e-4f)
-            : (min_p > 0.f ? std::min(temp * std::log(min_p) - 1e-4f, -16.0f * temp) : -16.0f * temp);
+        const float offset = min_p > 0.f ? (temp * std::log(min_p) - 1e-4f) : (-16.0f * temp);
         *h_cnt = 0;
         ncx::launch_filter_logits(e.d_logits, VOCAB, e.d_amax_val, offset, d_cnt, d_cands, MAX_CAND, e.st,
                                   top_k, d_hist, d_cut);
@@ -801,7 +799,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         // Speculative decode (greedy only): drafts from the client's predicted output and from the history, verified in one window.
         // Lossless: the output is what plain decoding gives (row-invariant kernels; CPU experts are off while this runs).
         if (g_serve_spec) {
-            static Spec2* sp = nullptr;  // costs and acceptance estimates carry over from request to request
+            static Spec2* sp_mode[2] = {nullptr, nullptr};  // separate cost/acceptance state for greedy and sampled requests
+            Spec2*& sp = sp_mode[temp > 0.f ? 1 : 0];
             if (!sp) sp = new Spec2(e);
             Spec2& S = *sp;
             S.cfg.use_mtp = mtp_live && e.acfg.spec_mtp;  // the MTP cells are filled during prefill and checkpointed (sp-draft)
@@ -831,9 +830,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             std::fflush(stdout);
             ++gen_cnt;
             if (y == 2) finish = "stop";
-            while (std::strcmp(finish, "length") == 0 && gen_cnt < max_new && e.pos + 2 < e.max_ctx) {
+            while (std::strcmp(finish, "length") == 0 && gen_cnt < max_new && e.pos + 1 < e.max_ctx) {
                 if (stop_req()) { finish = "stopped"; break; }
-                S.cfg.max_t = std::max(1, std::min(e.acfg.spec_max_t, e.max_ctx - e.pos - 1));
+                S.cfg.max_t = std::max(1, std::min(std::min(e.acfg.spec_max_t, e.Tmax), e.max_ctx - e.pos - 1));
                 bool stop = false;
                 NcxSampleCfg scfg{temp, top_p, min_p, top_k, &rng};
                 const int n = spec2_cycle(S, y, max_new - gen_cnt, emitted, stop, temp > 0.f ? &scfg : nullptr);

@@ -4093,7 +4093,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
             }
             if (det_topk) {
                 static const bool topk_cand = !std::getenv("NCX_TOPK_CAND") || std::atoi(std::getenv("NCX_TOPK_CAND")) != 0;
-                const int cand_cap = topk_cand ? (int)((32u << 20) / (size_t)std::max(1, tc)) : 0;
+                const int cand_cap = topk_cand ? (int)((16u << 20) / (size_t)std::max(1, tc)) : 0;
                 if (topk_fast) ncx::launch_topk_det_fast(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st,
                                                          topk_cand ? d_topk_cands : nullptr, cand_cap);
                 else ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);

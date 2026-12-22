@@ -62,7 +62,7 @@ __device__ __forceinline__ void mma_s8(int (&d)[4], const uint32_t (&a)[4], uint
 
 constexpr int PP_BM = 128, PP_BN = 128, PP_THREADS = 256;
 constexpr int PP_TILE = 128 * 64;  // bytes of one int8 operand tile (128 rows x 64 K)
-constexpr int PP_GRP_M = 8;        // CTA L2 swizzle group size along M
+constexpr int PP_GRP_M = 16;        // CTA L2 swizzle group size along M
 
 // Fast int32->float for 1-plane (!X16): |t| <= 64 * 127 * 127 = 1,032,256 < 2^22 -> IEEE-754 0x4B400000 zero-I2F bias is exact.
 // For X16 (t <<= 8), |t| can reach 264M > 2^22, so fall back to exact (float)t.

@@ -143,7 +143,7 @@ __global__ void __launch_bounds__(256, 4) k_topk_det_fast(
     // ---- Fast path: cache the boundary-bin indices in global scratch and emit + sort in shared memory.
     // Two full-row reads (Pass 1 histogram + Pass 2 collect) replace up to four passes (Pass 3 + ascending Emit).
     if (topk == 2048 && cand_buf != nullptr && cand_cap > 0 && b1_cnt <= (uint32_t)cand_cap) {
-        uint32_t* cand_row = cand_buf + (size_t)blockIdx.x * (size_t)cand_cap;
+        uint32_t* cand_row = cand_buf + (size_t)blockIdx.x * (size_t)cand_cap * 2u;
         for (int b = tid; b < 2048; b += 256) s_hist[b] = 0;
         if (tid == 0) { s_ccnt = 0; s_out = 0; }
         __syncthreads();
@@ -156,7 +156,7 @@ __global__ void __launch_bounds__(256, 4) k_topk_det_fast(
             } else if (bin == b1) {
                 atomicAdd(&s_hist[(k >> 10) & 0x7FFu], 1u);
                 const uint32_t ci = atomicAdd(&s_ccnt, 1u);
-                if (ci < (uint32_t)cand_cap) cand_row[ci] = (uint32_t)j;
+                if (ci < (uint32_t)cand_cap) { cand_row[2u * ci] = (uint32_t)j; cand_row[2u * ci + 1u] = k; }
             }
         };
         if (aligned4) {
@@ -174,7 +174,7 @@ __global__ void __launch_bounds__(256, 4) k_topk_det_fast(
         const uint32_t cand_n = s_ccnt;
         uint32_t f_thresh = 0u, f_ties = 1u;
         if (cand_n <= 1u) {
-            if (tid == 0) s_pref = ord_u32(__ldg(s_row + cand_row[0]));
+            if (tid == 0) s_pref = cand_row[1];
             __syncthreads();
             f_thresh = s_pref;
         } else {
@@ -185,7 +185,7 @@ __global__ void __launch_bounds__(256, 4) k_topk_det_fast(
                 if (tid == 0) s_pref = 0u;
                 __syncthreads();
                 for (uint32_t ci = (uint32_t)tid; ci < cand_n; ci += 256u) {
-                    const uint32_t k = ord_u32(__ldg(s_row + cand_row[ci]));
+                    const uint32_t k = cand_row[2u * ci + 1u];
                     if ((k & 0xFFFFFC00u) == pref2) s_pref = k;
                 }
                 __syncthreads();
@@ -194,7 +194,7 @@ __global__ void __launch_bounds__(256, 4) k_topk_det_fast(
                 for (int b = tid; b < 1024; b += 256) s_hist[b] = 0;
                 __syncthreads();
                 for (uint32_t ci = (uint32_t)tid; ci < cand_n; ci += 256u) {
-                    const uint32_t k = ord_u32(__ldg(s_row + cand_row[ci]));
+                    const uint32_t k = cand_row[2u * ci + 1u];
                     if ((k & 0xFFFFFC00u) == pref2) atomicAdd(&s_hist[k & 0x3FFu], 1u);
                 }
                 __syncthreads();
@@ -206,8 +206,8 @@ __global__ void __launch_bounds__(256, 4) k_topk_det_fast(
         if (tid == 0) s_ties = 0;
         __syncthreads();
         for (uint32_t ci = (uint32_t)tid; ci < cand_n; ci += 256u) {
-            const uint32_t j = cand_row[ci];
-            const uint32_t k = ord_u32(__ldg(s_row + j));
+            const uint32_t j = cand_row[2u * ci];
+            const uint32_t k = cand_row[2u * ci + 1u];
             if (k > f_thresh) {
                 const uint32_t pos = atomicAdd(&s_out, 1u);
                 if (pos < 2048u) dst[pos] = (int32_t)j;
@@ -225,8 +225,8 @@ __global__ void __launch_bounds__(256, 4) k_topk_det_fast(
             if (tid == 0) s_ties = 0;
             __syncthreads();
             for (uint32_t ci = (uint32_t)tid; ci < cand_n; ci += 256u) {
-                const uint32_t j = cand_row[ci];
-                const uint32_t k = ord_u32(__ldg(s_row + j));
+                const uint32_t j = cand_row[2u * ci];
+                const uint32_t k = cand_row[2u * ci + 1u];
                 if (k == f_thresh) {
                     const uint32_t p = atomicAdd(&s_ties, 1u);
                     if (p < 2048u) s_tie[p] = j;

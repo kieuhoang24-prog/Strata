@@ -474,7 +474,31 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16(
     __syncthreads();
 
     // 3. Parallel FP32 forward-sub for U_0[48,64] + intra-chunk output O_0[16,64] (64 threads in parallel)
-    if (tid < 64) {
+    if (tc == 16) {
+        if (tid < 64) {
+            const int dv = tid;
+            __nv_bfloat16 vraw[48];
+            #pragma unroll
+            for (int i = 0; i < 48; ++i) {
+                const int tl = i / 3, u = i - tl * 3;
+                vraw[i] = fused[(size_t)(t0 + tl) * FUSED_STRIDE + V_OFF + (h * 3 + u) * 64 + dv];
+            }
+            #pragma unroll
+            for (int i = 0; i < 48; ++i) {
+                float v = s_beta[i] * bf2f_u(vraw[i]);
+                for (int j = 0; j < i; ++j) v = fmaf(-sG[i][j], sh.sW[j][dv], v);
+                sh.sW[i][dv] = v;
+                ws_U0[i * 64 + dv] = f2bf_u(v);
+            }
+            #pragma unroll
+            for (int q = 0; q < 16; ++q) {
+                float o = 0.f;
+                const int jend = 3 * (q + 1);
+                for (int j = 0; j < jend; ++j) o = fmaf(sG[48 + q][j], sh.sW[j][dv], o);
+                ws_O0[q * 64 + dv] = f2bf_u(o);
+            }
+        }
+    } else if (tid < 64) {
         const int dv = tid;
         for (int i = 0; i < mc; ++i) {
             const int tl = i / 3;
@@ -497,23 +521,46 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16(
     // 4. Parallel FP32 forward-sub for W[48,128] + effective query Q_eff[16,128] (ALL 128 threads in parallel)
     {
         const int dk = tid;
-        for (int i = 0; i < mc; ++i) {
-            const int tl = i / 3;
-            const int u = i - tl * 3;
-            const float kn = bf2f_u(fused[(size_t)(t0 + tl) * FUSED_STRIDE + K_OFF + (h * 3 + u) * 128 + dk]) * s_kinv[i];
-            float w = s_beta[i] * s_gp[tl] * kn;
-            for (int j = 0; j < i; ++j) w = fmaf(-sG[i][j], sh.sW[j][dk], w);
-            sh.sW[i][dk] = w;
-            ws_W[i * 128 + dk] = f2bf_u(w);
+        if (tc == 16) {
+            __nv_bfloat16 kraw[48];
+            #pragma unroll
+            for (int i = 0; i < 48; ++i) {
+                const int tl = i / 3, u = i - tl * 3;
+                kraw[i] = fused[(size_t)(t0 + tl) * FUSED_STRIDE + K_OFF + (h * 3 + u) * 128 + dk];
+            }
+            #pragma unroll
+            for (int i = 0; i < 48; ++i) {
+                float w = s_beta[i] * s_gp[i / 3] * (bf2f_u(kraw[i]) * s_kinv[i]);
+                for (int j = 0; j < i; ++j) w = fmaf(-sG[i][j], sh.sW[j][dk], w);
+                sh.sW[i][dk] = w;
+                ws_W[i * 128 + dk] = f2bf_u(w);
+            }
+            #pragma unroll
+            for (int q = 0; q < 16; ++q) {
+                float qe = s_gp[q] * bf2f_u(sQ_save[q][dk]);
+                const int jend = 3 * (q + 1);
+                for (int j = 0; j < jend; ++j) qe = fmaf(-sG[48 + q][j], sh.sW[j][dk], qe);
+                ws_Qeff[q * 128 + dk] = f2bf_u(qe);
+            }
+        } else {
+            for (int i = 0; i < mc; ++i) {
+                const int tl = i / 3;
+                const int u = i - tl * 3;
+                const float kn = bf2f_u(fused[(size_t)(t0 + tl) * FUSED_STRIDE + K_OFF + (h * 3 + u) * 128 + dk]) * s_kinv[i];
+                float w = s_beta[i] * s_gp[tl] * kn;
+                for (int j = 0; j < i; ++j) w = fmaf(-sG[i][j], sh.sW[j][dk], w);
+                sh.sW[i][dk] = w;
+                ws_W[i * 128 + dk] = f2bf_u(w);
+            }
+            for (int i = mc; i < 48; ++i) ws_W[i * 128 + dk] = f2bf_u(0.f);
+            for (int q = 0; q < tc; ++q) {
+                float qe = s_gp[q] * bf2f_u(sQ_save[q][dk]);
+                const int jend = 3 * (q + 1);
+                for (int j = 0; j < jend; ++j) qe = fmaf(-sG[48 + q][j], sh.sW[j][dk], qe);
+                ws_Qeff[q * 128 + dk] = f2bf_u(qe);
+            }
+            for (int q = tc; q < 16; ++q) ws_Qeff[q * 128 + dk] = f2bf_u(0.f);
         }
-        for (int i = mc; i < 48; ++i) ws_W[i * 128 + dk] = f2bf_u(0.f);
-        for (int q = 0; q < tc; ++q) {
-            float qe = s_gp[q] * bf2f_u(sQ_save[q][dk]);
-            const int jend = 3 * (q + 1);
-            for (int j = 0; j < jend; ++j) qe = fmaf(-sG[48 + q][j], sh.sW[j][dk], qe);
-            ws_Qeff[q * 128 + dk] = f2bf_u(qe);
-        }
-        for (int q = tc; q < 16; ++q) ws_Qeff[q * 128 + dk] = f2bf_u(0.f);
     }
     if (tid == 0) *ws_gtot = s_gp[tc - 1];
 #else

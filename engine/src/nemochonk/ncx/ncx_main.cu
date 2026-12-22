@@ -3195,7 +3195,8 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
             bf16_linear(d_shortcut, l.gate, d_router, Tc, NEXP, H);
             nc_moe_router_topk(d_router, l.router_bias, d_lm_ids + (size_t)off * TOPK, d_lm_wts + (size_t)off * TOPK, Tc, NEXP, TOPK, ROUTED_SCALE, true, st);
             bf16_linear(d_shortcut, l.down, d_lm_latent + (size_t)off * LAT, Tc, LAT, H);
-            if (peer) peer->dispatch(l.moe_slot, Tc, d_lm_ids + (size_t)off * TOPK, d_lm_latent + (size_t)off * LAT, CLAMP, st);
+            if (peer) peer->dispatch(l.moe_slot, Tc, d_lm_ids + (size_t)off * TOPK, d_lm_latent + (size_t)off * LAT, CLAMP, st,
+                                     d_lm_wts + (size_t)off * TOPK);
             if (l.mixer) {
                 nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, Tc, H, R, EPS, st, false, nullptr);
                 if (l.mixer == 1) run_gdp(l, Tc, true);

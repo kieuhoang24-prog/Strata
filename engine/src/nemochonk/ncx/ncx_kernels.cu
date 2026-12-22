@@ -1736,8 +1736,9 @@ bool launch_dsa_indexer_scores_fast(const __nv_bfloat16* q_idx, const __nv_bfloa
     return dsapp::launch_dsa_indexer_scores_fast_impl(q_idx, w_idx, idx_k_cache, scores, pos_start, T, idx_heads, idx_dim, sm_ver, st);
 }
 
-void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st) {
-    dsapp::launch_topk_det_fast_impl(scores, stride, topk_out, pos_start, T, topk, st);
+void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st,
+                          uint32_t* cand_buf, int cand_cap) {
+    dsapp::launch_topk_det_fast_impl(scores, stride, topk_out, pos_start, T, topk, st, cand_buf, cand_cap);
 }
 
 bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,

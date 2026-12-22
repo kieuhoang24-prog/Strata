@@ -594,9 +594,9 @@ struct Engine {
             const int t = std::atoi(v);
             if (t >= 8) return std::min(t, 256);
         }
-        // Peer-pool (2-GPU) machines have the VRAM for a full 64-row indexer tile; keeping it >=32 also keeps the
-        // fast tensor-core indexer path active at 256K-1M instead of falling back to the slow vector kernel.
-        if (peer_pool && max_ctx >= 262144) return 64;
+        // Peer-pool (2-GPU) machines have the VRAM for a full 128-row indexer tile (8 warps, 2 CTAs/SM); keeping it
+        // >=32 also keeps the fast tensor-core indexer path active at 256K-1M instead of the slow vector fallback.
+        if (peer_pool && max_ctx >= 262144) return 128;
         if (max_ctx >= 524288) return 8;
         if (max_ctx >= 262144) return 16;
         return IDX_TILE;
@@ -652,6 +652,7 @@ struct Engine {
     float *d_idx_scores = nullptr, *d_split_o = nullptr, *d_split_ml = nullptr;
     size_t idx_scores_elems = 0;
     uint32_t* d_idx_topk_scratch = nullptr;
+    uint32_t* d_topk_cands = nullptr;  // 8M-entry boundary-bin index cache for the fast long-context radix top-k
     int32_t* d_idx_topk = nullptr;
     float* d_router = nullptr;
     int32_t* d_topk_ids = nullptr;
@@ -705,6 +706,7 @@ struct Engine {
     std::vector<double> peer_vram_caps;
     void setup_experts_peer();
     bool ensure_kv_for(int tokens);
+    void ensure_vision_vram(size_t bytes);
     void shrink_hot_pool_for_kv(size_t want_free);
     void restore_hot_pool_after_kv();
     int cpu_threads = -1, cpu_admit = 3;
@@ -1333,6 +1335,7 @@ struct Engine {
         sc += std::max(gdp_sc, dsa_sc);              // GDP and DSA scratch aliased
         if (acfg.gdp_wy) sc += (double)gdp_wy_alloc_bytes();
         sc += (double)std::min(Tmax, idx_tile()) * max_ctx * 4 + (2052.0 + max_ctx) * 4;
+        sc += (double)(8u << 20) * sizeof(uint32_t);  // d_topk_cands
         sc += T * NEXP * 4 + T * TOPK * 8 + T * LAT * 2 * 3 + T * LAT * 4 * 2 + T * TOPK * IDIM * 4 + T * TOPK * LAT * 4 + T * TOPK * (8192 + 32 * 4);
         sc += T * H * 2;                              // final_h
         sc += (double)(want_golden ? std::min(Tmax, 128) : 8) * VOCAB * 4;
@@ -1798,6 +1801,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     idx_scores_elems = (size_t)std::min(Tmax, idx_tile()) * (size_t)max_ctx;
     d_idx_scores = dalloc<float>(idx_scores_elems);
     d_idx_topk_scratch = dalloc<uint32_t>((size_t)2052 + (size_t)max_ctx);
+    d_topk_cands = dalloc<uint32_t>(8u << 20);
     logit_rows = want_golden ? std::min(Tmax, 128) : 8;
     d_logits = dalloc<float>((size_t)logit_rows * VOCAB);
     d_xh = dalloc<float>((size_t)8 * 12288);
@@ -2740,9 +2744,9 @@ bool Engine::ensure_kv_for(int tokens) {
     if (target_kv > cur_kv) {
         const size_t need_kv = target_kv - cur_kv;
         const size_t margin = 128ull << 20;
-        // Keep room for the GPU vision encoder's temporary activation buffer (fp32, tiled: ~1.5 GiB at 1540x1540, plus slack)
-        // so image requests and OpenCode compaction do not OOM after long-context KV growth.
-        const size_t vision_reserve = vision_loaded_gpu ? (size_t)(1792ull << 20) : 0;
+        // Vision's temporary activation buffer is reserved on demand through the GpuVision VRAM hook right before it
+        // is allocated, so text-only long-context sessions keep that VRAM for hot experts.
+        const size_t vision_reserve = 0;
         size_t fb = 0, tb = 0;
         ncx_mem_info(&fb, &tb);
         if (fb < need_kv + margin + vision_reserve && pool_elastic && !pp_on) {
@@ -2766,6 +2770,20 @@ bool Engine::ensure_kv_for(int tokens) {
                      kv_arena.reserved_bytes() / 1073741824.0, (tb - fb) / 1073741824.0);
     }
     return true;
+}
+
+void Engine::ensure_vision_vram(size_t bytes) {
+    if (!pool_elastic || pp_on) return;
+    const size_t margin = 128ull << 20;
+    size_t fb = 0, tb = 0;
+    ncx_mem_info(&fb, &tb);
+    if (fb < bytes + margin) {
+        shrink_hot_pool_for_kv(bytes + margin - fb);
+        size_t fa = 0, ta = 0;
+        ncx_mem_info(&fa, &ta);
+        std::fprintf(stderr, "[vision] GPU headroom %.2f GiB: hot slots -> %d, free %.2f GiB\n",
+                     bytes / 1073741824.0, tier.nhot_active, fa / 1073741824.0);
+    }
 }
 
 // sp-pp-pool + Milestone 1: borrow the row scratch + layer-major super-batch buffers + static ExpDesc staging plan
@@ -4074,7 +4092,10 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
                                     smv >= 80, det_topk);
             }
             if (det_topk) {
-                if (topk_fast) ncx::launch_topk_det_fast(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+                static const bool topk_cand = !std::getenv("NCX_TOPK_CAND") || std::atoi(std::getenv("NCX_TOPK_CAND")) != 0;
+                const int cand_cap = topk_cand ? (int)((8u << 20) / (size_t)std::max(1, tc)) : 0;
+                if (topk_fast) ncx::launch_topk_det_fast(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st,
+                                                         topk_cand ? d_topk_cands : nullptr, cand_cap);
                 else ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
             }
         }
@@ -4673,6 +4694,11 @@ static int ncx_vmmtest() {
 
 #include "ncx_pptest.inc"
 
+static Engine* g_vision_engine = nullptr;
+static void ncx_engine_vision_vram_hook(size_t bytes) {
+    if (g_vision_engine) g_vision_engine->ensure_vision_vram(bytes);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n"); return 1; }
     {   // host wake-up policy of the per-layer router sync (NCX_SCHED=auto|spin|yield|block; spin measured no faster on the 3090 box)
@@ -4832,6 +4858,8 @@ int main(int argc, char** argv) {
         return 0;
     }
     Engine e;
+    g_vision_engine = &e;
+    ncx_vision_set_vram_hook(ncx_engine_vision_vram_hook);
     e.taps_dir = taps;
     e.cvec_file = cvec_file;
     e.cvec_scale = cvec_scale_arg;

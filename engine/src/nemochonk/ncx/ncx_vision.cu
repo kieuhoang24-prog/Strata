@@ -37,6 +37,8 @@ static inline rocblas_status cublasGemmStridedBatchedEx(
 #include <cstdio>
 #include <cstring>
 
+static void (*g_vision_vram_hook)(size_t) = nullptr;
+
 namespace {
 
 typedef __nv_bfloat16 bf16;
@@ -381,6 +383,7 @@ struct GpuVision {
             if (act) cudaFree(act);
             act = nullptr;
             act_bytes = 0;
+            if (g_vision_vram_hook) g_vision_vram_hook(off);
             VCK(cudaMalloc(&act, off));
             act_bytes = off;
         }
@@ -465,6 +468,8 @@ void GpuVision::ncxv_f32_to_bf16(const float* a, bf16* b, size_t cnt) { k_f32_to
 // ------------------------------------------------------------------------------------------------
 // front end
 // ------------------------------------------------------------------------------------------------
+void ncx_vision_set_vram_hook(void (*fn)(size_t)) { g_vision_vram_hook = fn; }
+
 struct NcxVisionImpl {
     bool gpu = false;
     std::unique_ptr<GpuVision> g;

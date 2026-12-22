@@ -60,6 +60,10 @@ struct NcxVision {
 // integrated/UMA device; otherwise CPU. mode: "auto" (default), "gpu", "cpu".
 bool ncx_vision_pick_gpu(const std::string& mode, int cuda_device, std::string* why = nullptr);
 
+// Optional callback invoked (device 0 current) right after the old activation buffer is freed and before a larger one
+// is allocated: lets the engine unmapped hot expert slots to make room for the GPU vision encoder at long context.
+void ncx_vision_set_vram_hook(void (*fn)(size_t bytes));
+
 // Load an image file (PNG/JPEG/BMP/... via stb_image), composite alpha on white, resize (bicubic, PIL-style
 // antialiased support when shrinking) to target_h x target_w and normalise with the Pixtral/CLIP mean/std.
 // target_h/target_w <= 0: keep the aspect, shrink so the longer side <= max_side (1540), round each side up to a

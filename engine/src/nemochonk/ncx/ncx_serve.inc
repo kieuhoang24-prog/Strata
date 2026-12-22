@@ -870,6 +870,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             next = pick();
         }
         const double tg_ms = (now_s() - tg0) * 1000.0;
+        if (e.prof) { e.pprint(gen_cnt); e.pacc.clear(); }
         add_ckpt();  // end of generation (covers the prompt and every token fed back)
         // DONE ... <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>  (the two last fields: tokens proposed from the request's
         // `predict=` ids and how many of them the target accepted; history-lookup drafts are counted on stderr)

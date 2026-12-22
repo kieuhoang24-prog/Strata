@@ -1335,7 +1335,7 @@ struct Engine {
         sc += std::max(gdp_sc, dsa_sc);              // GDP and DSA scratch aliased
         if (acfg.gdp_wy) sc += (double)gdp_wy_alloc_bytes();
         sc += (double)std::min(Tmax, idx_tile()) * max_ctx * 4 + (2052.0 + max_ctx) * 4;
-        sc += (double)(8u << 20) * sizeof(uint32_t);  // d_topk_cands
+        sc += (double)(32u << 20) * sizeof(uint32_t);  // d_topk_cands
         sc += T * NEXP * 4 + T * TOPK * 8 + T * LAT * 2 * 3 + T * LAT * 4 * 2 + T * TOPK * IDIM * 4 + T * TOPK * LAT * 4 + T * TOPK * (8192 + 32 * 4);
         sc += T * H * 2;                              // final_h
         sc += (double)(want_golden ? std::min(Tmax, 128) : 8) * VOCAB * 4;
@@ -1801,7 +1801,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     idx_scores_elems = (size_t)std::min(Tmax, idx_tile()) * (size_t)max_ctx;
     d_idx_scores = dalloc<float>(idx_scores_elems);
     d_idx_topk_scratch = dalloc<uint32_t>((size_t)2052 + (size_t)max_ctx);
-    d_topk_cands = dalloc<uint32_t>(8u << 20);
+    d_topk_cands = dalloc<uint32_t>(32u << 20);
     logit_rows = want_golden ? std::min(Tmax, 128) : 8;
     d_logits = dalloc<float>((size_t)logit_rows * VOCAB);
     d_xh = dalloc<float>((size_t)8 * 12288);
@@ -4093,7 +4093,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
             }
             if (det_topk) {
                 static const bool topk_cand = !std::getenv("NCX_TOPK_CAND") || std::atoi(std::getenv("NCX_TOPK_CAND")) != 0;
-                const int cand_cap = topk_cand ? (int)((8u << 20) / (size_t)std::max(1, tc)) : 0;
+                const int cand_cap = topk_cand ? (int)((32u << 20) / (size_t)std::max(1, tc)) : 0;
                 if (topk_fast) ncx::launch_topk_det_fast(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st,
                                                          topk_cand ? d_topk_cands : nullptr, cand_cap);
                 else ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);

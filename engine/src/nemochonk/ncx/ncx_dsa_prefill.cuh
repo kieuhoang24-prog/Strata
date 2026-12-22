@@ -9,6 +9,8 @@
 // Copyright (c) 2026 Niko1221 and the Strata contributors, SPDX-License-Identifier: MIT.
 #pragma once
 
+#include <cub/block/block_radix_sort.cuh>
+
 namespace ncx {
 namespace dsapp {
 
@@ -103,6 +105,8 @@ __global__ void __launch_bounds__(256, 4) k_topk_det_fast(
     __shared__ uint32_t s_cand[1024];  // cached ordered keys for boundary bin when count <= 1024
     __shared__ uint32_t s_wgt[8], s_weq[8];
     __shared__ uint32_t s_bin, s_rem, s_cnt, s_pref, s_ccnt, s_bmin, s_bmax, s_out, s_ties;
+    using TopkRadixSort = cub::BlockRadixSort<uint32_t, 256, 8>;
+    __shared__ typename TopkRadixSort::TempStorage s_rsort;
 
     // ---- Pass 1: 11 bits [31:21] (2048 bins), vectorized float4 loads ----
     for (int b = tid; b < 2048; b += 256) s_hist[b] = 0;
@@ -231,10 +235,18 @@ __global__ void __launch_bounds__(256, 4) k_topk_det_fast(
             __syncthreads();
             for (uint32_t i = tie_cnt + (uint32_t)tid; i < 2048u; i += 256u) s_tie[i] = 0xFFFFFFFFu;
             __syncthreads();
-            topk_bitonic_sort_2048(s_tie, tid);
-            for (uint32_t k = (uint32_t)tid; k < f_ties && k < tie_cnt; k += 256u) {
-                const uint32_t pos = base_out + k;
-                if (pos < 2048u) dst[pos] = (int32_t)s_tie[k];
+            uint32_t tkeys[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) tkeys[j] = s_tie[tid * 8 + j];
+            TopkRadixSort tsorter(s_rsort);
+            tsorter.Sort(tkeys);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t rank = (uint32_t)(tid * 8 + j);
+                if (rank < f_ties && rank < tie_cnt) {
+                    const uint32_t pos = base_out + rank;
+                    if (pos < 2048u) dst[pos] = (int32_t)tkeys[j];
+                }
             }
             __syncthreads();
         } else {
@@ -258,11 +270,13 @@ __global__ void __launch_bounds__(256, 4) k_topk_det_fast(
             }
         }
 
-        uint32_t* s_sort = s_hist;
-        for (int i = tid; i < 2048; i += 256) s_sort[i] = (uint32_t)dst[i];
-        __syncthreads();
-        topk_bitonic_sort_2048(s_sort, tid);
-        for (int i = tid; i < 2048; i += 256) dst[i] = (int32_t)s_sort[i];
+        uint32_t fkeys[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) fkeys[j] = (uint32_t)dst[tid * 8 + j];
+        TopkRadixSort fsorter(s_rsort);
+        fsorter.Sort(fkeys);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) dst[tid * 8 + j] = (int32_t)fkeys[j];
         return;
     }
 
@@ -458,13 +472,30 @@ __device__ __forceinline__ void mqa_mma_bf16(float* x, const uint32_t* a, uint32
 #endif
 }
 
-// High-throughput 128x64 8-warp BF16 mma.sync DSA indexer score kernel (sm_80+).
-// 1 CTA (256 threads = 8 warps) computes a 128(Q) x 64(K) tile across up to 4 indexer heads in registers:
-//   - Loads K[64, 128] ONCE into SMEM and shares it across 128 queries (2x fewer K reads).
-//   - XOR-swizzled 128-wide shared rows (no padding): 48 KiB SMEM -> 2 CTAs/SM (16 warps) instead of 2x4 warps.
-//   - Routing weights are read through the read-only cache (no sW shared tile).
-//   - Accumulates sum_h w_h * relu(q_h . k) purely in registers (zero s_dot/s_tot SMEM round-trips).
-__global__ void __launch_bounds__(256, 2) k_dsa_indexer_scores_fast(
+__device__ __forceinline__ void idx_ldmatrix_x4(const void* p, uint32_t (&a)[4]) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const uint32_t addr = (uint32_t)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(addr));
+#else
+    (void)p; (void)a;
+#endif
+}
+__device__ __forceinline__ void idx_ldmatrix_x2(const void* p, uint32_t (&b)[2]) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const uint32_t addr = (uint32_t)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                 : "=r"(b[0]), "=r"(b[1]) : "r"(addr));
+#else
+    (void)p; (void)b;
+#endif
+}
+
+// High-throughput 64x64 8-warp BF16 mma.sync DSA indexer score kernel (sm_80+).
+// 1 CTA (256 threads: 4 M tiles x 2 N halves) computes a 64(Q) x 64(K) tile across up to 4 heads:
+//   - XOR-swizzled 128-wide shared rows (no padding), 32 KiB SMEM -> 3 CTAs/SM (24 warps).
+//   - ldmatrix.x4 for A fragments and ldmatrix.x2 for each B tile: ldmatrix cuts shared-load issue overhead.
+__global__ void __launch_bounds__(256, 3) k_dsa_indexer_scores_fast(
     const __nv_bfloat16* __restrict__ q_idx,
     const __nv_bfloat16* __restrict__ w_idx,
     const __nv_bfloat16* __restrict__ idx_k_cache,
@@ -472,23 +503,23 @@ __global__ void __launch_bounds__(256, 2) k_dsa_indexer_scores_fast(
     int pos_start, int T, int score_stride, int idx_heads, float w_scale) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     const int j0 = blockIdx.x * 64;
-    const int t0 = blockIdx.y * 128;
-    const int tc = min(128, T - t0);
+    const int t0 = blockIdx.y * 64;
+    const int tc = min(64, T - t0);
     if (tc <= 0 || j0 > pos_start + t0 + tc - 1) return;
     const int jc = min(64, (pos_start + t0 + tc) - j0);
 
     const int tid = threadIdx.x;
-    const int wid = tid >> 5;
+    const int warp = tid >> 5;
     const int lane = tid & 31;
     const int r = lane >> 2;
     const int c = lane & 3;
+    const int wm = warp & 3;
+    const int wn_half = warp >> 2;
+    const int n_base = wn_half * 4;
 
     __shared__ __align__(16) __nv_bfloat16 sK[64][128];
-    __shared__ __align__(16) __nv_bfloat16 sQ[128][128];
+    __shared__ __align__(16) __nv_bfloat16 sQ[64][128];
 
-    // Load K[j0..j0+63, 0..127] ONCE via cp.async (64 * 16 = 1024 16B vectors = 4 per thread).
-    // 16-byte chunks are stored at word offset (chunk_word ^ ((row & 7) << 2)) so the MMA fragment loads below
-    // hit distinct banks across the (r, c) lane layout without row padding.
     #pragma unroll
     for (int it = 0; it < 4; ++it) {
         const int idx = tid + it * 256;
@@ -501,14 +532,14 @@ __global__ void __launch_bounds__(256, 2) k_dsa_indexer_scores_fast(
     }
     asm volatile("cp.async.commit_group;");
 
-    float tot[8][4] = {};
-    const int m0 = wid * 16;
+    float tot[4][4] = {};
+    const int m0 = wm * 16;
     const int qr0 = m0 + r;
     const int qr1 = qr0 + 8;
 
     for (int h = 0; h < idx_heads; ++h) {
         #pragma unroll
-        for (int it = 0; it < 8; ++it) {
+        for (int it = 0; it < 4; ++it) {
             const int idx = tid + it * 256;
             const int qr = idx >> 4;
             const int kc = (idx & 15) << 3;
@@ -521,26 +552,24 @@ __global__ void __launch_bounds__(256, 2) k_dsa_indexer_scores_fast(
         asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();
 
-        float dot[8][4] = {};
-        const int rsw = r << 2;
+        float dot[4][4] = {};
+        const int amat = lane >> 3;
+        const int alrow = lane & 7;
+        const int arow = m0 + alrow + ((amat & 1) << 3);
+        const int bmat = (lane >> 3) & 1;
         #pragma unroll
         for (int k0 = 0; k0 < 128; k0 += 16) {
-            const int w0 = (k0 >> 1) + c;
-            const int sw0 = (w0 ^ rsw) * 4;
-            const int sw1 = ((w0 + 4) ^ rsw) * 4;
-            const char* qp0 = reinterpret_cast<const char*>(sQ[m0 + r + 0]);
-            const char* qp1 = reinterpret_cast<const char*>(sQ[m0 + r + 8]);
+            const int achunk = (k0 >> 3) + ((amat >> 1) & 1);
+            const int asw = achunk ^ alrow;
             uint32_t a[4];
-            a[0] = *reinterpret_cast<const uint32_t*>(qp0 + sw0);
-            a[1] = *reinterpret_cast<const uint32_t*>(qp1 + sw0);
-            a[2] = *reinterpret_cast<const uint32_t*>(qp0 + sw1);
-            a[3] = *reinterpret_cast<const uint32_t*>(qp1 + sw1);
+            idx_ldmatrix_x4(reinterpret_cast<const char*>(sQ[arow]) + asw * 16, a);
             #pragma unroll
-            for (int n = 0; n < 8; ++n) {
-                const char* kp = reinterpret_cast<const char*>(sK[n * 8 + r]);
-                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(kp + sw0);
-                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(kp + sw1);
-                mqa_mma_bf16(dot[n], a, b0, b1);
+            for (int n = 0; n < 4; ++n) {
+                const int brow = (n_base + n) * 8 + alrow;
+                const int bsw = ((k0 >> 3) + bmat) ^ alrow;
+                uint32_t b[2];
+                idx_ldmatrix_x2(reinterpret_cast<const char*>(sK[brow]) + bsw * 16, b);
+                mqa_mma_bf16(dot[n], a, b[0], b[1]);
             }
         }
         const float wq0 = (qr0 < tc)
@@ -550,7 +579,7 @@ __global__ void __launch_bounds__(256, 2) k_dsa_indexer_scores_fast(
             ? (__bfloat162float(__ldg(w_idx + (size_t)(t0 + qr1) * idx_heads + h)) * w_scale)
             : 0.0f;
         #pragma unroll
-        for (int n = 0; n < 8; ++n) {
+        for (int n = 0; n < 4; ++n) {
             tot[n][0] = fmaf(wq0, fmaxf(0.0f, dot[n][0]), tot[n][0]);
             tot[n][1] = fmaf(wq0, fmaxf(0.0f, dot[n][1]), tot[n][1]);
             tot[n][2] = fmaf(wq1, fmaxf(0.0f, dot[n][2]), tot[n][2]);
@@ -562,8 +591,8 @@ __global__ void __launch_bounds__(256, 2) k_dsa_indexer_scores_fast(
     const int lim0 = pos_start + t0 + qr0;
     const int lim1 = pos_start + t0 + qr1;
     #pragma unroll
-    for (int n = 0; n < 8; ++n) {
-        const int col0 = j0 + n * 8 + 2 * c;
+    for (int n = 0; n < 4; ++n) {
+        const int col0 = j0 + (n_base + n) * 8 + 2 * c;
         const int col1 = col0 + 1;
         if (qr0 < tc) {
             if (col0 <= lim0) scores[(size_t)(t0 + qr0) * score_stride + col0] = tot[n][0];
@@ -830,7 +859,7 @@ static bool launch_dsa_indexer_scores_fast_impl(const __nv_bfloat16* q_idx, cons
     if (sm_ver >= 80 && T >= 32 && idx_dim == 128 && idx_heads <= 4) {
         const int max_kv = pos_start + T;
         const float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
-        dim3 grid((max_kv + 63) / 64, (T + 127) / 128);
+        dim3 grid((max_kv + 63) / 64, (T + 63) / 64);
         k_dsa_indexer_scores_fast<<<grid, 256, 0, st>>>(q_idx, w_idx, idx_k_cache, scores, pos_start, T, max_kv, idx_heads, w_scale);
         return true;
     }

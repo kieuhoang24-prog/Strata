@@ -810,6 +810,15 @@ struct NcEngine::Impl {
         const int64_t cv = kv_chunks_for_bytes(tokens, kv_row_b, gran);
         const int64_t ci = kv_chunks_for_bytes(tokens, (size_t)cfg.dsa_head_dim * sizeof(__nv_bfloat16), gran);
         auto take_fn = [&]() -> uint64_t {
+            // Keep a free-VRAM floor while the model is live so the vision projector (mmproj)
+            // can always allocate its temporary CUDA buffers, even after a long context has
+            // grown the elastic KV cache. Past the floor, borrow expert chunks as usual.
+            if (stats) {
+                size_t fb = 0, tb = 0;
+                if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb < (192ULL << 20) + gran) {
+                    if (uint64_t h = borrow_expert_chunk(g, *stats)) return h;
+                }
+            }
             uint64_t h = nc_vmm_chunk_new(g.dev_id, gran);
             if (h != 0) return h;
             return stats ? borrow_expert_chunk(g, *stats) : 0;
@@ -938,7 +947,7 @@ struct NcEngine::Impl {
         }
     }
 
-    static constexpr size_t kMaxCheckpoints = 4;
+    static constexpr size_t kMaxCheckpoints = 16;
     std::vector<PrefixCheckpoint> checkpoints;
     NcPrefixKvTracker prefix_kv;
     std::unique_ptr<strata::spec::SuffixDrafter> suffix_drafter;
@@ -4154,7 +4163,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         impl_->suffix_synced_len = 0;
     }
     if (!opts.mmproj_path.empty()) {
-        if (!impl_->mmproj.load(opts.mmproj_path, opts.gpu_ids[0], err)) return false;
+        if (!impl_->mmproj.load(opts.mmproj_path, opts.mmproj_cpu ? -1 : opts.gpu_ids[0], err)) return false;
         if (impl_->mmproj.config().projection_dim != cfg_.dim) {
             err = "mmproj projection_dim (" + std::to_string(impl_->mmproj.config().projection_dim) +
                   ") != model dim (" + std::to_string(cfg_.dim) + ")";
@@ -4233,7 +4242,7 @@ bool NcEngine::save_prefix_checkpoint() {
     if ((int)impl_->prefix_kv.kv_tokens.size() < cur_pos_) return false;
     for (int i = 0; i < cur_pos_; ++i) {
         int t = active_tokens_[(size_t)i];
-        if (t < 0 || impl_->prefix_kv.kv_tokens[(size_t)i] != t) return false; // physical KV must match active tokens
+        if (t == -1 || impl_->prefix_kv.kv_tokens[(size_t)i] != t) return false; // physical KV must match active tokens
     }
     if (impl_->mtp.loaded && (impl_->mtp.pos < 0 || impl_->mtp.pos > (int)impl_->prefix_kv.mtp_kv_tokens.size())) {
         return false;
@@ -4289,7 +4298,14 @@ bool NcEngine::save_prefix_checkpoint() {
         }
     }
     if (impl_->checkpoints.size() >= Impl::kMaxCheckpoints) {
-        impl_->checkpoints.erase(impl_->checkpoints.begin());
+        // Keep long-prompt checkpoints: evict the smallest checkpoint (oldest on ties),
+        // so tiny side requests (titles/summaries) cannot push out a long conversation prefix.
+        auto victim = std::min_element(impl_->checkpoints.begin(), impl_->checkpoints.end(),
+            [](const Impl::PrefixCheckpoint& a, const Impl::PrefixCheckpoint& b) {
+                if (a.tokens.size() != b.tokens.size()) return a.tokens.size() < b.tokens.size();
+                return a.pos < b.pos;
+            });
+        impl_->checkpoints.erase(victim);
     }
     impl_->checkpoints.push_back(std::move(cp));
     return true;
@@ -4310,7 +4326,7 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
         (!impl_->mtp.loaded || (impl_->mtp.pos >= 0 && impl_->mtp.pos <= (int)impl_->prefix_kv.mtp_kv_tokens.size()))) {
         bool match = true;
         for (int i = 0; i < cur_pos_; ++i) {
-            if (active_tokens_[(size_t)i] < 0 ||
+            if (active_tokens_[(size_t)i] == -1 ||
                 active_tokens_[(size_t)i] != token_ids[i] ||
                 impl_->prefix_kv.kv_tokens[(size_t)i] != token_ids[i]) {
                 match = false;
@@ -4489,15 +4505,17 @@ bool NcEngine::forward_embeddings_bf16(const uint16_t* emb_bf16, int T,
                                        bool need_full_logits,
                                        std::vector<float>* out_last_logits,
                                        int* out_greedy_id,
-                                       std::string& err) {
-    return forward_input_impl(nullptr, emb_bf16, T, need_full_logits, out_last_logits, out_greedy_id, err);
+                                       std::string& err,
+                                       const int* emb_tags) {
+    return forward_input_impl(nullptr, emb_bf16, T, need_full_logits, out_last_logits, out_greedy_id, err, emb_tags);
 }
 
 bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16, int T,
                                   bool need_full_logits,
                                   std::vector<float>* out_last_logits,
                                   int* out_greedy_id,
-                                  std::string& err) {
+                                  std::string& err,
+                                  const int* emb_tags) {
     if (T <= 0) return true;
     if (!token_ids && !emb_bf16) {
         err = "forward_input_impl: both token_ids and emb_bf16 are null";
@@ -4520,8 +4538,8 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         const int n_gpus = (int)impl_->gpus.size();
 
         // Update physical DSA KV token map and invalidate any prefix checkpoints whose KV range is overwritten
-        impl_->prefix_kv.on_trunk_write(cur_pos_, token_ids ? (token_ids + done) : nullptr,
-                                        chunk, impl_->checkpoints);
+        const int* write_tags = token_ids ? (token_ids + done) : (emb_tags ? (emb_tags + done) : nullptr);
+        impl_->prefix_kv.on_trunk_write(cur_pos_, write_tags, chunk, impl_->checkpoints);
 
         if (token_ids) {
             impl_->stage_token_embeddings(token_ids + done, chunk, H, cfg_.vocab_size, impl_->h_emb_stage);
@@ -4696,7 +4714,8 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
 
         done += chunk;
         for (int ci = 0; ci < chunk; ++ci) {
-            active_tokens_.push_back(token_ids ? token_ids[done - chunk + ci] : -1);
+            active_tokens_.push_back(token_ids ? token_ids[done - chunk + ci]
+                                               : (emb_tags ? emb_tags[done - chunk + ci] : -1));
         }
 
         if (is_last_chunk) {

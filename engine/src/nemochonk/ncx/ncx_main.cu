@@ -312,6 +312,12 @@ struct Layer {
     float* router_bias = nullptr;
     bf16 *down = nullptr, *up = nullptr;
     QLin sh_w1, sh_w2;
+    float* d_cvec = nullptr;
+    int cvec_rank = 0;
+    int cvec_block = -1;
+    void cvec_project(float* streams, int T, int R, cudaStream_t st) const {
+        if (cvec_rank) ncx::launch_cvec_project(streams, d_cvec + cvec_rank, d_cvec, cvec_rank, T, H, R, st);
+    }
 };
 
 // routed-expert storage: either every slab resident in one exact copy of Section 4 (FULL), or a slot pool in VRAM
@@ -589,7 +595,7 @@ struct Engine {
         return IDX_TILE;
     }
     void alloc_row_scratch(size_t T);
-    int pp_begin(int n_tokens, int tmax);  // returns the chunk size the caller should use for a prefill of n_tokens rows (Tmax when the borrow is not possible / not useful)
+    int pp_begin(int n_tokens, int tmax, bool allow_super = false, int super_cap = 0);  // returns the chunk size the caller should use for a prefill of n_tokens rows (Tmax when the borrow is not possible / not useful)
     void pp_end();
     void fetch_experts_batch(const int* gs, const int* slots, int count, cudaStream_t cs);
     void prefill_super(const int* ids, int M_tot, bool want_last_logits);
@@ -610,6 +616,10 @@ struct Engine {
     size_t bytes_trunk = 0, bytes_experts = 0, bytes_state = 0;
     int pos = 0;
     std::string taps_dir;
+    std::string cvec_file;
+    double cvec_scale = 0.7;
+    int cvec_first = 0, cvec_last = 1000000;
+    bool cvec_active = false;
 
     // scratch
     float* d_streams = nullptr;
@@ -1604,6 +1614,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         CK(cudaMemcpy(ones768, ones.data(), LAT * 2, cudaMemcpyHostToDevice));
     }
     int moe_slot = 0;
+    int cvec_block_cur = -1;
     for (int lid : pack.layer_ids) {
         Layer l;
         l.lid = lid;
@@ -1693,7 +1704,45 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                 l.pf.emplace_back(l.up, (size_t)H * LAT * 2);
             }
         }
+        if (l.mixer != 0) { ++cvec_block_cur; l.cvec_block = cvec_block_cur; }
+        else if (l.ffn == 1) { l.cvec_block = cvec_block_cur; }
+        else if (l.ffn != 0) { ++cvec_block_cur; l.cvec_block = cvec_block_cur; }
         L.push_back(l);
+    }
+    if (!cvec_file.empty() && cvec_scale != 0.0) {
+        std::ifstream cf(cvec_file, std::ios::binary);
+        if (!cf) { std::fprintf(stderr, "[ncx] cvec: cannot open %s\n", cvec_file.c_str()); return false; }
+        char magic[4]; int32_t nb = 0, dim = 0, mr = 0;
+        cf.read(magic, 4); cf.read((char*)&nb, 4); cf.read((char*)&dim, 4); cf.read((char*)&mr, 4);
+        if (!cf || std::memcmp(magic, "NCV1", 4) != 0 || dim != H || nb < 1 || nb > 1024 || mr < 1 || mr > 3) {
+            std::fprintf(stderr, "[ncx] cvec: bad NCV1 header (dim=%d nb=%d mr=%d, expected dim=%d)\n", dim, nb, mr, H);
+            return false;
+        }
+        int active = 0;
+        for (int b = 0; b < nb; ++b) {
+            int32_t rank = 0;
+            cf.read((char*)&rank, 4);
+            if (!cf || rank < 0 || rank > mr) { std::fprintf(stderr, "[ncx] cvec: bad rank in block %d\n", b); return false; }
+            if (rank == 0) continue;
+            std::vector<float> row((size_t)rank * (size_t)(dim + 1));
+            cf.read((char*)row.data(), (std::streamsize)(row.size() * sizeof(float)));
+            if (!cf) { std::fprintf(stderr, "[ncx] cvec: truncated file at block %d\n", b); return false; }
+            for (int k = 0; k < rank; ++k) row[(size_t)k] *= (float)cvec_scale;
+            if (b < cvec_first || b > cvec_last) continue;
+            int placed = 0;
+            for (auto& l : L) {
+                if (l.cvec_block != b) continue;
+                float* dev = nullptr;
+                if (cudaMalloc(&dev, row.size() * sizeof(float)) != cudaSuccess) { std::fprintf(stderr, "[ncx] cvec: cudaMalloc failed\n"); return false; }
+                if (cudaMemcpy(dev, row.data(), row.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) { std::fprintf(stderr, "[ncx] cvec: cudaMemcpy failed\n"); return false; }
+                l.d_cvec = dev;
+                l.cvec_rank = rank;
+                ++placed;
+            }
+            if (placed) ++active;
+        }
+        cvec_active = active > 0;
+        if (cvec_active) std::fprintf(stderr, "[ncx] cvec: %d active blocks (scale %.3f, layers %d..%d, max rank %d)\n", active, cvec_scale, cvec_first, cvec_last, mr);
     }
     if (moe_slot != (int)pack.moe_ids.size()) {
         std::fprintf(stderr, "moe layer count mismatch: found %d, manifest says %d\n", moe_slot, (int)pack.moe_ids.size());
@@ -2669,14 +2718,17 @@ bool Engine::ensure_kv_for(int tokens) {
     if (target_kv > cur_kv) {
         const size_t need_kv = target_kv - cur_kv;
         const size_t margin = 128ull << 20;
+        // Keep room for the GPU vision encoder's temporary activation buffer (fp32, tiled: ~1.5 GiB at 1540x1540, plus slack)
+        // so image requests and OpenCode compaction do not OOM after long-context KV growth.
+        const size_t vision_reserve = vision_loaded_gpu ? (size_t)(1792ull << 20) : 0;
         size_t fb = 0, tb = 0;
         ncx_mem_info(&fb, &tb);
-        if (fb < need_kv + margin && pool_elastic && !pp_on) {
-            shrink_hot_pool_for_kv(need_kv + margin - fb);
+        if (fb < need_kv + margin + vision_reserve && pool_elastic && !pp_on) {
+            shrink_hot_pool_for_kv(need_kv + margin + vision_reserve - fb);
         }
         if (!kv_arena.ensure((size_t)tokens)) {
             if (pool_elastic && !pp_on) {
-                shrink_hot_pool_for_kv(need_kv + (256ull << 20));
+                shrink_hot_pool_for_kv(need_kv + (256ull << 20) + vision_reserve);
                 if (!kv_arena.ensure((size_t)tokens)) return false;
             } else {
                 return false;
@@ -2696,14 +2748,17 @@ bool Engine::ensure_kv_for(int tokens) {
 
 // sp-pp-pool + Milestone 1: borrow the row scratch + layer-major super-batch buffers + static ExpDesc staging plan
 // from the coldest hot expert slots. Returns the per-chunk size C (Tmax when borrow is not possible / not useful).
-int Engine::pp_begin(int n_tokens, int tmax) {
+int Engine::pp_begin(int n_tokens, int tmax, bool allow_super, int super_cap) {
     if (pp_on) return pp_T;
     if (kv_elastic && pos + n_tokens <= max_ctx) {
         if (!ensure_kv_for(pos + n_tokens)) { std::fprintf(stderr, "elastic KV: out of memory growing to %d tokens\n", pos + n_tokens); std::exit(5); }
     }
     if (std::getenv("NCX_PP_CHUNK") && pp_max <= 0) return tmax;
     if (!std::getenv("NCX_PP_CHUNK") && (double)arch.vram_bytes < 7.5 * 1073741824.0) return tmax;
-    if (tmax <= 8 || !pp_cls_ok("NCX_PP_CHUNK") || tier.full || peer || !taps_dir.empty() || sub_cb || tier.nhot_active < 8) return tmax;
+    const char* peer_pp = std::getenv("NCX_PEER_PP");
+    const bool peer_pp_on = peer && peer_pool && allow_super && peer_pp && std::strcmp(peer_pp, "1") == 0;
+    if (peer && (!peer_pp_on || prof || n_tokens < tmax + 9)) return tmax;
+    if (tmax <= 8 || (!peer_pp_on && !pp_cls_ok("NCX_PP_CHUNK")) || tier.full || !taps_dir.empty() || sub_cb || tier.nhot_active < 8) return tmax;
     if (n_tokens <= tmax && pp_max <= tmax) return tmax;
     if (n_tokens < 2048 && n_tokens <= tmax) return tmax;
     const bool small_vram = (double)arch.vram_bytes < 10.5 * 1073741824.0;
@@ -2714,7 +2769,9 @@ int Engine::pp_begin(int n_tokens, int tmax) {
     const int default_stage = small_vram ? std::min(16, std::max(8, tier.nhot_active / 24)) : 64;
     const int stage_n = std::getenv("NCX_PP_STAGE") ? std::atoi(std::getenv("NCX_PP_STAGE")) : default_stage;
     const size_t extra = (size_t)std::max(0, stage_n) * tier.slot_bytes;
-    int T = std::min(std::max(pp_max, tmax), n_tokens);
+    // Peer transport and expert scratch hold at most tmax rows, even for larger super-batches.
+    const int eff_pp_max = peer_pp_on ? tmax : pp_max;
+    int T = std::min(std::max(eff_pp_max, tmax), n_tokens);
     // Align chunk size T to multiple of 64 when > tmax
     if (T > tmax && T < n_tokens) T = std::max(tmax, T & ~63);
     size_t row_need = 0;
@@ -2748,6 +2805,7 @@ int Engine::pp_begin(int n_tokens, int tmax) {
         const double hot_gib = (double)hot_span / 1073741824.0;
         int default_cap = (hot_gib >= 18.0) ? 65536 : (hot_gib >= 10.0 ? 32768 : 16384);
         if (const char* v = std::getenv("NCX_PP_LM_MAX")) default_cap = std::max(T, std::atoi(v));
+        else if (super_cap > 0) default_cap = std::min(default_cap, std::max(T, super_cap));
         const double lm_frac = std::getenv("NCX_PP_LM_FRAC") ? std::atof(std::getenv("NCX_PP_LM_FRAC")) : 0.35;
         const size_t max_borrow = (size_t)(std::min(frac, lm_frac) * (double)hot_span);
         int cand = std::min(n_tokens, default_cap);
@@ -2758,6 +2816,7 @@ int Engine::pp_begin(int n_tokens, int tmax) {
         }
     }
     const bool use_multi = (super_T > T);
+    if (peer_pp_on && (!use_multi || nscr_total < 2)) return tmax;
     const size_t lm_need = use_multi ? ((size_t)super_T * per_tok_lm + 4096) : zacc_s1_need;
     const size_t need = row_need + extra + tab_need + lm_need;
 
@@ -2812,7 +2871,9 @@ int Engine::pp_begin(int n_tokens, int tmax) {
             const size_t g = m * NEXP + (size_t)e;
             ncx::ExpDesc d = h_tab_meta[g];
             const int r = tier.res[g];
-            if (r >= 0 && r < tier.nhot_active) {
+            if (peer && peer_own1[g]) {
+                d.base = nullptr;
+            } else if (r >= 0 && r < tier.nhot_active) {
                 d.base = tier.d_pool + tier.slot_off[(size_t)r];
             } else {
                 d.base = nullptr;
@@ -3085,12 +3146,14 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
                     if (l.mixer == 1) run_gdp(l, Tc, true);
                     else run_dsa(l.dsa, pos + off, Tc, true);
                     qlin_write(l.mixer == 1 ? l.gdp.wo : l.dsa.wo, (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o), Tc, false, l.a_write, l.a_ret, d_mixer, nullptr);
+                    l.cvec_project(d_streams, Tc, R, st);
                 }
                 if (l.ffn == 1) {
                     nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, Tc, H, R, EPS, st, false, nullptr);
                     qlin(l.d_w1, d_ffn_in, Tc, d_dense_inter);
                     nc_clamped_relu2_inplace(d_dense_inter, (int64_t)Tc * 12288, CLAMP, st);
                     qlin_write(l.d_w2, d_dense_inter, Tc, false, l.f_write, l.f_ret, d_ffn_out, nullptr);
+                    l.cvec_project(d_streams, Tc, R, st);
                 }
             }
             continue;
@@ -3101,15 +3164,19 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
             const int Tc = std::min(C, M_tot - off);
             d_streams = d_lm_streams + (size_t)off * R * H;
             nc_wide_read_rmsnorm(d_streams, l.sc_read, l.sc_norm, d_shortcut, Tc, H, R, EPS, st, false, nullptr);
-            nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, Tc, NEXP, H, st);
+            bf16_linear(d_shortcut, l.gate, d_router, Tc, NEXP, H);
             nc_moe_router_topk(d_router, l.router_bias, d_lm_ids + (size_t)off * TOPK, d_lm_wts + (size_t)off * TOPK, Tc, NEXP, TOPK, ROUTED_SCALE, true, st);
-            nc_bf16_linear(cb, d_shortcut, l.down, d_lm_latent + (size_t)off * LAT, Tc, LAT, H, st);
+            bf16_linear(d_shortcut, l.down, d_lm_latent + (size_t)off * LAT, Tc, LAT, H);
+            if (peer) peer->dispatch(l.moe_slot, Tc, d_lm_ids + (size_t)off * TOPK, d_lm_latent + (size_t)off * LAT, CLAMP, st);
             if (l.mixer) {
                 nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, Tc, H, R, EPS, st, false, nullptr);
                 if (l.mixer == 1) run_gdp(l, Tc, true);
                 else run_dsa(l.dsa, pos + off, Tc, true);
                 qlin_write(l.mixer == 1 ? l.gdp.wo : l.dsa.wo, (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o), Tc, false, l.a_write, l.a_ret, d_mixer, nullptr);
+                l.cvec_project(d_streams, Tc, R, st);
             }
+            if (peer) peer->combine_accum(l.moe_slot, Tc, d_lm_ids + (size_t)off * TOPK, d_lm_wts + (size_t)off * TOPK,
+                                          d_lm_zacc + (size_t)off * LAT, true, st);
         }
         // B2 = routed experts: resident first, then each off-card staging group ONCE across all S chunks!
         const ncx::ExpDesc* d_tab_res = d_pp_res_tab + (size_t)l.moe_slot * NEXP;
@@ -3120,7 +3187,7 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
             ncx::set_expert_rows(Tc);
             ncx::launch_expert_pairs(d_tab_res, d_lm_ids + (size_t)off * TOPK, nullptr, Tc * TOPK, TOPK, CLAMP, d_e8p, xs, st);
             ncx::launch_expert_combine_accum(d_tab_res, d_lm_ids + (size_t)off * TOPK, xs.y, d_lm_wts + (size_t)off * TOPK,
-                                             Tc, TOPK, d_lm_zacc + (size_t)off * LAT, true, st);
+                                             Tc, TOPK, d_lm_zacc + (size_t)off * LAT, /*first_group=*/!peer, st);
         }
 #if defined(STRATA_USE_HIP)
         if (next_stg == 0) { issue_stg(); issue_stg(); }
@@ -3151,11 +3218,12 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
             d_streams = d_lm_streams + (size_t)off * R * H;
             ncx::launch_f32_to_bf16(d_lm_zacc + (size_t)off * LAT, d_zroute, (size_t)Tc * LAT, st);
             nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, Tc, LAT, EPS, st);
-            nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, Tc, H, LAT, st);
+            bf16_linear(d_znorm, l.up, d_routed_out, Tc, H, LAT);
             nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, Tc, H, R, EPS, st, false, nullptr);
             qlin(l.sh_w1, d_ffn_in, Tc, d_shared_inter);
             qlin_act(l.sh_w2, d_shared_inter, Tc, d_shared_out);
             nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, Tc, H, R, st, false);
+            l.cvec_project(d_streams, Tc, R, st);
         }
     }
     d_streams = saved_streams;
@@ -3170,12 +3238,21 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
 }
 
 void Engine::prefill_prompt(const int* ids, int n_tokens, int tmax, bool want_last_logits) {
-    const int ppc = pp_begin(n_tokens, tmax);
+    const int ppc = pp_begin(n_tokens, tmax, /*allow_super=*/!prof);
     if (pp_on && pp_lm_on && !prof) {
         const int step_cap = std::max(pp_T, pp_super_T);
-        for (int o = 0; o < n_tokens; o += step_cap) {
-            const int step = std::min(step_cap, n_tokens - o);
-            prefill_super(ids + o, step, want_last_logits && (o + step == n_tokens));
+        int o = 0;
+        while (o < n_tokens) {
+            int step = std::min(step_cap, n_tokens - o);
+            const int tail = step % pp_T;
+            if (step > pp_T && tail > 0 && tail <= 8) step -= tail;
+            if (step <= 8) {
+                forward(ids + o, step);
+                if (want_last_logits && o + step == n_tokens) logits(step - 1, 1);
+            } else {
+                prefill_super(ids + o, step, want_last_logits && (o + step == n_tokens));
+            }
+            o += step;
         }
         return;
     }
@@ -3999,7 +4076,7 @@ void Engine::forward(const int* ids, int T) {
     int bi = 0;
     static const int dbgp = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;  // timing probes: 4 = no GDP layers, 8 = no shared experts, 16 = no router/down/up of the routed branch
     static const bool wstep_env = !std::getenv("NCX_WIDE_STEP") || std::atoi(std::getenv("NCX_WIDE_STEP")) != 0;
-    const bool use_wstep = wstep_env && T <= 8 && R == 3 && (H & 3) == 0 && taps_dir.empty() && !tap_cb && !sub_cb && !fuse_decode_ok(T) && dbgp == 0 && !spec_on;
+    const bool use_wstep = wstep_env && T <= 8 && R == 3 && (H & 3) == 0 && taps_dir.empty() && !tap_cb && !sub_cb && !fuse_decode_ok(T) && dbgp == 0 && !spec_on && !cvec_active;
     struct PendingWrite {
         const bf16* u0 = nullptr;
         const bf16* u1 = nullptr;
@@ -4039,6 +4116,7 @@ void Engine::forward(const int* ids, int T) {
             pw = {d_mixer, nullptr, l.a_write, l.a_ret};
         } else {
             qlin_write(wo, m_in, T, false, l.a_write, l.a_ret, d_mixer, nullptr);
+            l.cvec_project(d_streams, T, R, st);
         }
         pmark(l.mixer == 1 ? "mixer_gdp" : "mixer_dsa");
         if (sub_cb) { sub_cb("normed", d_normed, (size_t)T * H * 2); sub_cb("mixer", d_mixer, (size_t)T * H * 2); }
@@ -4260,10 +4338,11 @@ void Engine::forward(const int* ids, int T) {
                 pw = {d_ffn_out, nullptr, l.f_write, l.f_ret};
             } else {
                 qlin_write(l.d_w2, d_dense_inter, T, fuse_dact, l.f_write, l.f_ret, d_ffn_out, nullptr);
+                l.cvec_project(d_streams, T, R, st);
             }
         } else if (l.ffn == 2 && sh_early_done) {
             if (use_wstep) pw = {d_routed_out, d_shared_out, l.f_write, l.f_ret};
-            else nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, false);
+            else { nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, false); l.cvec_project(d_streams, T, R, st); }
             hts(3);
         } else if (l.ffn == 2) {
             if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, false, nullptr);
@@ -4271,7 +4350,7 @@ void Engine::forward(const int* ids, int T) {
             if (sub_cb) { sub_cb("ffn_in", d_ffn_in, (size_t)T * H * 2); sub_cb("shared_inter", d_shared_inter, (size_t)T * IDIM * 2); }
             const bool late_write = defer_pool || peer || use_wstep;  // the routed output is produced after the shared expert (or deferred via wide_step)
             if (late_write) { if (!(dbgp & 8)) qlin_act(l.sh_w2, d_shared_inter, T, d_shared_out); }
-            else qlin_write(l.sh_w2, d_shared_inter, T, true, l.f_write, l.f_ret, d_shared_out, d_routed_out);
+            else { qlin_write(l.sh_w2, d_shared_inter, T, true, l.f_write, l.f_ret, d_shared_out, d_routed_out); l.cvec_project(d_streams, T, R, st); }
             hts(3);
             if (defer_pool) {  // routed tail: the copies issued before the mixer have had the mixer + shared expert to finish
                 run_moe_pool(l, T, 3);  // wait for the router ids (the mixer + shared expert are queued), classify, start the copies / CPU experts
@@ -4294,7 +4373,7 @@ void Engine::forward(const int* ids, int T) {
                 }
             }
             if (use_wstep) pw = {d_routed_out, d_shared_out, l.f_write, l.f_ret};
-            else if (late_write) nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, false);
+            else if (late_write) { nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, false); l.cvec_project(d_streams, T, R, st); }
         }
         pmark(l.ffn == 1 ? "ffn_dense" : (l.ffn == 2 ? "ffn_moe_rest" : "other"));
         hts(6);
@@ -4596,13 +4675,15 @@ int main(int argc, char** argv) {
 #if defined(STRATA_USE_HIP)
     if (cmd == "vmmtest") return ncx_vmmtest();  // elastic KV buffers: independence + kernel write / read-back
 #endif
-    std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file;
+    std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file, cvec_file;
     bool info_kv = false;
     bool vision_gpu = false;
     int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0;
     double vram_cap = 0, ram_gib_arg = -1, plan_total = 0, vram_cap1 = 0, peer_share0_arg = -1;
     int peer_dev_arg = -1;
     bool peer_staged_arg = false;
+    double cvec_scale_arg = 0.7;
+    int cvec_first_arg = 0, cvec_last_arg = 1000000;
 #if !defined(STRATA_USE_HIP)
     const char* pool_env = std::getenv("NCX_PEER_POOL");
     bool peer_pool_arg = pool_env && std::strcmp(pool_env, "1") == 0;
@@ -4651,6 +4732,9 @@ int main(int argc, char** argv) {
         else if (a == "--peer-staged") peer_staged_arg = true;
         else if (a == "--peer-share0") peer_share0_arg = std::atof(nx().c_str());
         else if (a == "--vram-gib1") vram_cap1 = std::atof(nx().c_str());
+        else if (a == "--cvec") cvec_file = nx();
+        else if (a == "--cvec-scale") cvec_scale_arg = std::atof(nx().c_str());
+        else if (a == "--cvec-layers") { cvec_first_arg = std::atoi(nx().c_str()); cvec_last_arg = std::atoi(nx().c_str()); }
     }
     if (peer_dev_arg == -2) {  // --peer-auto: the next visible CUDA device (the primary is the first one CUDA lists = the fastest)
         int nd = 0;
@@ -4684,6 +4768,10 @@ int main(int argc, char** argv) {
     }
     Engine e;
     e.taps_dir = taps;
+    e.cvec_file = cvec_file;
+    e.cvec_scale = cvec_scale_arg;
+    e.cvec_first = cvec_first_arg;
+    e.cvec_last = cvec_last_arg;
     e.cpu_threads = cpu_experts_arg;
     e.prof = std::getenv("NCX_PROF") != nullptr;
     g_prof_engine = &e;

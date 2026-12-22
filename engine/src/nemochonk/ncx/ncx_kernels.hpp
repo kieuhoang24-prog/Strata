@@ -165,6 +165,9 @@ void launch_wide_step(float* streams,
                       const float* read_param0, const __nv_bfloat16* norm_w0, __nv_bfloat16* out0,
                       const float* read_param1, const __nv_bfloat16* norm_w1, __nv_bfloat16* out1,
                       int T, int H, float eps, cudaStream_t st);
+// NCV1 runtime refusal-subspace projection on the 3 wide residual streams (H = hidden, R = 3).
+void launch_cvec_project(float* streams, const float* basis, const float* scales,
+                         int rank, int T, int H, int R, cudaStream_t st);
 void launch_routed_experts(const ExpDesc* tab, const int* d_ids, const float* d_wts, const __nv_bfloat16* z, int T,
                            int K10, float clamp_scale, const uint8_t* e8p, ExpertScratch& sc, __nv_bfloat16* z_out,
                            cudaStream_t st);

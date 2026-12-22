@@ -662,16 +662,37 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         int o = reused;
         bool stopped = false;
         double last_pp = t0;
-        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(n - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
+        const bool serve_super_ok = !has_new_img_tokens && !e.prof;
+        const bool serve_cap_4k = serve_super_ok && e.peer && e.peer_pool && prefix_cache && !std::getenv("NCX_PP_LM_MAX");
+        const int serve_super_cap = serve_cap_4k ? 4096 : 0;
+        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(n - o, tmax, serve_super_ok, serve_super_cap);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
+        const int mtp_tail = (mtp_live && e.mtp.loaded) ? (e.mtp.W_mtp + 2) : 0;
+        bool used_super = false;
         while (o < n) {
-            int T = std::min(ppc, n - o);
             const int to4k = 4096 - (o % 4096);
-            if (to4k < T) T = to4k;
-            if (ppc > tmax && T <= 8 && o + T < n) T = std::min(n - o, 9);  // never a decode-sized chunk in the middle of a borrowed prefill (it would end the borrow)
-            e.forward(ids.data() + o, T);
-            if (mtp_live) mtp_prefill_chunk(e, ids.data(), o, T, n, have_prev);
-            o += T;
-            if (o == n) e.logits(T - 1, 1);
+            int super_step = 0;
+            if (e.pp_on && e.pp_lm_on && serve_super_ok && e.peer && (n - o) > mtp_tail) {
+                const int step_cap = std::max(e.pp_T, e.pp_super_T);
+                super_step = std::min(step_cap, (n - o) - mtp_tail);
+                if (serve_cap_4k && to4k < super_step) super_step = to4k;
+                const int tail = super_step % e.pp_T;
+                if (super_step > e.pp_T && tail > 0 && tail <= 8) super_step -= tail;
+                if (super_step <= e.pp_T) super_step = 0;
+            }
+            if (super_step > e.pp_T) {
+                e.prefill_super(ids.data() + o, super_step, o + super_step == n);
+                used_super = true;
+                o += super_step;
+            } else {
+                if (used_super) { CK(cudaStreamSynchronize(e.st)); CK(cudaStreamSynchronize(e.stc)); used_super = false; }
+                int T = std::min(ppc, n - o);
+                if (to4k < T) T = to4k;
+                if (ppc > tmax && T <= 8 && o + T < n) T = std::min(n - o, 9);  // never a decode-sized chunk in the middle of a borrowed prefill (it would end the borrow)
+                e.forward(ids.data() + o, T);
+                if (mtp_live) mtp_prefill_chunk(e, ids.data(), o, T, n, have_prev);
+                o += T;
+                if (o == n) e.logits(T - 1, 1);
+            }
             if (o < n && o % 4096 == 0) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
             const double nw = now_s();
             if (nw - last_pp > 0.25 || o == n) {
@@ -681,6 +702,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
             if (stop_req()) { stopped = true; break; }
         }
+        if (used_super) { CK(cudaStreamSynchronize(e.st)); CK(cudaStreamSynchronize(e.stc)); used_super = false; }
         const double pp_ms = (now_s() - t0) * 1000.0;
         if (stopped) {
             if (e.pp_on) e.pp_end();

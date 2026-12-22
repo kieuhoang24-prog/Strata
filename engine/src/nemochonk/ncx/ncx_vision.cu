@@ -371,9 +371,10 @@ struct GpuVision {
             return o;
         };
         const size_t nd = (size_t)n * D * E, nf = (size_t)n * FF * E;
+        const int qbt = std::min(n, 2048);   // query tile for attention: bounds S/P VRAM (n*qbt instead of n*n)
         const size_t o_img = take((size_t)3 * h * w * 4), o_pt = take((size_t)n * 588 * E), o_hid = take(nd), o_xn = take(nd),
                      o_q = take(nd), o_k = take(nd), o_v = take(nd), o_ao = take(nd), o_a = take(nf), o_b = take(nf),
-                     o_s = take(nn * hc * 4), o_p = take(nn * hc * E), o_unf = take((size_t)nt * 4 * D * E),
+                     o_s = take((size_t)n * qbt * hc * 4), o_p = take((size_t)n * qbt * hc * E), o_unf = take((size_t)nt * 4 * D * E),
                      o_mg = take((size_t)nt * D * E), o_ai = take((size_t)nt * 3072 * E), o_yo = take((size_t)nt * 3072 * E),
                      o_ob = take((size_t)nt * 3072 * 2);
         if (off > act_bytes) {
@@ -408,13 +409,17 @@ struct GpuVision {
             k_rope<T><<<(n * 1024 + 255) / 256, 256, 0, st>>>(q, n, wp, d_fr);
             k_rope<T><<<(n * 1024 + 255) / 256, 256, 0, st>>>(k, n, wp, d_fr);
             for (int h0 = 0; h0 < 16; h0 += hc) {
-                VCB(cublasGemmStridedBatchedEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, n, n, 128, &one, k + h0 * 128, dt, 2048, 128, q + h0 * 128,
-                                               dt, 2048, 128, &zero, S, CUDA_R_32F, n, (long long)nn, hc, ctype(),
-                                               CUBLAS_GEMM_DEFAULT));
-                k_softmax<T><<<(unsigned)(n * hc), 256, 0, st>>>(S, n, scale, P);
-                VCB(cublasGemmStridedBatchedEx(cb, CUBLAS_OP_N, CUBLAS_OP_N, 128, n, n, &one, v + h0 * 128, dt, 2048, 128, P, dt, n,
-                                               (long long)nn, &zero, ao + h0 * 128, dt, 2048, 128, hc, ctype(),
-                                               CUBLAS_GEMM_DEFAULT));
+                for (int q0 = 0; q0 < n; q0 += qbt) {
+                    const int nq = std::min(qbt, n - q0);
+                    const long long stride_sp = (long long)n * nq;
+                    VCB(cublasGemmStridedBatchedEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, n, nq, 128, &one, k + h0 * 128, dt, 2048, 128,
+                                                   q + (size_t)q0 * 2048 + h0 * 128, dt, 2048, 128, &zero, S, CUDA_R_32F, n,
+                                                   stride_sp, hc, ctype(), CUBLAS_GEMM_DEFAULT));
+                    k_softmax<T><<<(unsigned)(nq * hc), 256, 0, st>>>(S, n, scale, P);
+                    VCB(cublasGemmStridedBatchedEx(cb, CUBLAS_OP_N, CUBLAS_OP_N, 128, nq, n, &one, v + h0 * 128, dt, 2048, 128,
+                                                   P, dt, n, stride_sp, &zero, ao + (size_t)q0 * 2048 + h0 * 128, dt, 2048, 128,
+                                                   hc, ctype(), CUBLAS_GEMM_DEFAULT));
+                }
             }
             if (!qlinear<T>(L.wo, ao, n, q, err)) return false;
             k_add<T><<<g_nd, 256, 0, st>>>(hid, q, (size_t)n * D);

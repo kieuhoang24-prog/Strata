@@ -48,6 +48,7 @@ struct NcEngineOpts {
     int kv_init_tokens = 4096;          // --kv-init: initial mapped KV tokens when elastic=true
     NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0)
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
+    bool mmproj_cpu = false;            // --mmproj-cpu: run the vision projector on CPU (no GPU temp VRAM)
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     bool quiet = false;
 };
@@ -203,7 +204,7 @@ struct NcPrefixKvTracker {
         if (cp.pos <= 0 || (int)cp.tokens.size() != cp.pos) return false;
         if ((int)kv_tokens.size() < cp.pos) return false;
         for (int i = 0; i < cp.pos; ++i) {
-            if (cp.tokens[(size_t)i] < 0 || kv_tokens[(size_t)i] != cp.tokens[(size_t)i]) return false;
+            if (cp.tokens[(size_t)i] == -1 || kv_tokens[(size_t)i] != cp.tokens[(size_t)i]) return false;
         }
         if (mtp_loaded) {
             if (cp.mtp_pos < 0 || (int)cp.mtp_tokens.size() != cp.mtp_pos) return false;
@@ -311,7 +312,8 @@ public:
                                  bool need_full_logits,
                                  std::vector<float>* out_last_logits,
                                  int* out_greedy_id,
-                                 std::string& err);
+                                 std::string& err,
+                                 const int* emb_tags = nullptr);
 
     bool has_mmproj() const;
     bool encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
@@ -346,7 +348,8 @@ private:
                             bool need_full_logits,
                             std::vector<float>* out_last_logits,
                             int* out_greedy_id,
-                            std::string& err);
+                            std::string& err,
+                            const int* emb_tags = nullptr);
 
     struct Impl;
     std::unique_ptr<Impl> impl_;

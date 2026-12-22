@@ -594,6 +594,9 @@ struct Engine {
             const int t = std::atoi(v);
             if (t >= 8) return std::min(t, 256);
         }
+        // Peer-pool (2-GPU) machines have the VRAM for a full 64-row indexer tile; keeping it >=32 also keeps the
+        // fast tensor-core indexer path active at 256K-1M instead of falling back to the slow vector kernel.
+        if (peer_pool && max_ctx >= 262144) return 64;
         if (max_ctx >= 524288) return 8;
         if (max_ctx >= 262144) return 16;
         return IDX_TILE;

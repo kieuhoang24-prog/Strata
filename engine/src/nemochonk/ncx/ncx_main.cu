@@ -590,6 +590,10 @@ struct Engine {
                || arch.cls == ncx::ArchClass::VOLTA || arch.cls == ncx::ArchClass::RDNA4 || arch.cls == ncx::ArchClass::RDNA3 || arch.cls == ncx::ArchClass::RDNA2;
     }
     int idx_tile() const {
+        if (const char* v = std::getenv("NCX_IDX_TILE")) {
+            const int t = std::atoi(v);
+            if (t >= 8) return std::min(t, 256);
+        }
         if (max_ctx >= 524288) return 8;
         if (max_ctx >= 262144) return 16;
         return IDX_TILE;

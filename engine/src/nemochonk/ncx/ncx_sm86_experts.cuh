@@ -204,97 +204,100 @@ __device__ __forceinline__ void w1_mx_load(const ExpDesc& d, int r0, int lane, u
 template <bool X16>
 __global__ void __launch_bounds__(256) k_w1q(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
                                              const __nv_bfloat16* __restrict__ zb, const uint8_t* __restrict__ e8p, int K10, float clamp_scale,
-                                             int8_t* __restrict__ aq, float* __restrict__ asc) {
+                                             int8_t* __restrict__ aq, float* __restrict__ asc, int np) {
     constexpr int COLS = 768;
     __shared__ __align__(16) int8_t xq[COLS];
     __shared__ __align__(16) int8_t xr[X16 ? COLS : 16];
     __shared__ float xsc[6];
     __shared__ __align__(16) float hs[128];
     __shared__ __align__(16) uint32_t lut[4096];
-    const int p = pl ? pl[blockIdx.y] : blockIdx.y;
-    const int t = p / K10;
-    const ExpDesc d = tab[ids[p]];
-    if (d.base == nullptr) return;  // sp-moe: expert not in the pool (device-side residency table): another launch computes this pair
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    if (d.c1 == DC_S3) init_s3_lut(lut);
     const int chunk = blockIdx.x;
-    // sp-micro: MXFP4 weights do not depend on the activation: request group 0 now, so its DRAM latency overlaps the prologue below
-    const bool mx = d.c1 == DC_MX;
-    uint32_t wvn[4][3], evn[4][3];
-    if (mx) w1_mx_load(d, chunk * 128 + warp * 16, lane, wvn, evn);
-    if (warp < COLS / 128) {
-        float v[4];
-        const __nv_bfloat16* zr = zb + (size_t)t * COLS + warp * 128 + lane * 4;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) v[i] = __bfloat162float(zr[i]);
-        if (d.flags & 1) warp_fwht128(v, lane);
-        float sc;
-        uint32_t wh, wl;
-        quant128<X16>(v, sc, wh, wl);
-        *reinterpret_cast<uint32_t*>(xq + warp * 128 + lane * 4) = wh;
-        if constexpr (X16) *reinterpret_cast<uint32_t*>(xr + warp * 128 + lane * 4) = wl;
-        if (lane == 0) xsc[warp] = sc;
-    }
-    __syncthreads();
-    int2 xh[3], xlo[3];
-    float xl[3];
-    #pragma unroll
-    for (int it = 0; it < 3; ++it) {
-        xh[it] = *reinterpret_cast<const int2*>(xq + it * 256 + lane * 8);
-        if constexpr (X16) xlo[it] = *reinterpret_cast<const int2*>(xr + it * 256 + lane * 8);
-        else xlo[it] = make_int2(0, 0);
-        xl[it] = xsc[it * 2 + (lane >> 4)];
-    }
-    if (mx) {
-        // software pipeline: the words of group g+1 are in flight while group g is multiplied (same arithmetic, same order)
-        #pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            uint32_t wv[4][3], ev[4][3];
+    for (int py = blockIdx.y; py < np; py += gridDim.y) {
+        const int p = pl ? pl[py] : py;
+        const int t = p / K10;
+        const ExpDesc d = tab[ids[p]];
+        if (d.base == nullptr) continue;  // sp-moe: expert not in the pool (device-side residency table): another launch computes this pair
+        if (d.c1 == DC_S3) init_s3_lut(lut);
+        // sp-micro: MXFP4 weights do not depend on the activation: request group 0 now, so its DRAM latency overlaps the prologue below
+        const bool mx = d.c1 == DC_MX;
+        uint32_t wvn[4][3], evn[4][3];
+        if (mx) w1_mx_load(d, chunk * 128 + warp * 16, lane, wvn, evn);
+        if (warp < COLS / 128) {
+            float v[4];
+            const __nv_bfloat16* zr = zb + (size_t)t * COLS + warp * 128 + lane * 4;
             #pragma unroll
-            for (int j = 0; j < 4; ++j)
-                #pragma unroll
-                for (int it = 0; it < 3; ++it) { wv[j][it] = wvn[j][it]; ev[j][it] = evn[j][it]; }
-            if (g < 3) w1_mx_load(d, chunk * 128 + warp * 16 + (g + 1) * 4, lane, wvn, evn);
-            float acc[4];
+            for (int i = 0; i < 4; ++i) v[i] = __bfloat162float(zr[i]);
+            if (d.flags & 1) warp_fwht128(v, lane);
+            float sc;
+            uint32_t wh, wl;
+            quant128<X16>(v, sc, wh, wl);
+            *reinterpret_cast<uint32_t*>(xq + warp * 128 + lane * 4) = wh;
+            if constexpr (X16) *reinterpret_cast<uint32_t*>(xr + warp * 128 + lane * 4) = wl;
+            if (lane == 0) xsc[warp] = sc;
+        }
+        __syncthreads();
+        int2 xh[3], xlo[3];
+        float xl[3];
+        #pragma unroll
+        for (int it = 0; it < 3; ++it) {
+            xh[it] = *reinterpret_cast<const int2*>(xq + it * 256 + lane * 8);
+            if constexpr (X16) xlo[it] = *reinterpret_cast<const int2*>(xr + it * 256 + lane * 8);
+            else xlo[it] = make_int2(0, 0);
+            xl[it] = xsc[it * 2 + (lane >> 4)];
+        }
+        if (mx) {
+            // software pipeline: the words of group g+1 are in flight while group g is multiplied (same arithmetic, same order)
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float a = 0.f;
+            for (int g = 0; g < 4; ++g) {
+                uint32_t wv[4][3], ev[4][3];
                 #pragma unroll
-                for (int it = 0; it < 3; ++it) a = fmaf(mx_val<X16>(wv[j][it], xh[it], xlo[it], ev[j][it]), xl[it], a);
-                acc[j] = a;
+                for (int j = 0; j < 4; ++j)
+                    #pragma unroll
+                    for (int it = 0; it < 3; ++it) { wv[j][it] = wvn[j][it]; ev[j][it] = evn[j][it]; }
+                if (g < 3) w1_mx_load(d, chunk * 128 + warp * 16 + (g + 1) * 4, lane, wvn, evn);
+                float acc[4];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float a = 0.f;
+                    #pragma unroll
+                    for (int it = 0; it < 3; ++it) a = fmaf(mx_val<X16>(wv[j][it], xh[it], xlo[it], ev[j][it]), xl[it], a);
+                    acc[j] = a;
+                }
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float v = warp_sum(acc[j]);
+                    if (lane == 0) hs[warp * 16 + g * 4 + j] = v;
+                }
             }
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const float v = warp_sum(acc[j]);
-                if (lane == 0) hs[warp * 16 + g * 4 + j] = v;
+        } else {
+            _Pragma(NCX_STR(unroll NCX_W1G_UNROLL))
+            for (int g = 0; g < 4; ++g) {
+                const int r0 = chunk * 128 + warp * 16 + g * 4;
+                float acc[4];
+                if (d.c1 == DC_E8P) w1_group<DC_E8P, X16>(d, r0, lane, xh, xlo, xl, e8p, lut, acc);
+                else w1_group<DC_S3, X16>(d, r0, lane, xh, xlo, xl, e8p, lut, acc);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float v = warp_sum(acc[j]);
+                    if (lane == 0) hs[warp * 16 + g * 4 + j] = v;
+                }
             }
         }
-    } else {
-        _Pragma(NCX_STR(unroll NCX_W1G_UNROLL))
-        for (int g = 0; g < 4; ++g) {
-            const int r0 = chunk * 128 + warp * 16 + g * 4;
-            float acc[4];
-            if (d.c1 == DC_E8P) w1_group<DC_E8P, X16>(d, r0, lane, xh, xlo, xl, e8p, lut, acc);
-            else w1_group<DC_S3, X16>(d, r0, lane, xh, xlo, xl, e8p, lut, acc);
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const float v = warp_sum(acc[j]);
-                if (lane == 0) hs[warp * 16 + g * 4 + j] = v;
-            }
+        __syncthreads();
+        if (warp == 0) {
+            const float4 hv = *reinterpret_cast<const float4*>(hs + lane * 4);
+            float v[4] = {act_relu2(hv.x, clamp_scale), act_relu2(hv.y, clamp_scale), act_relu2(hv.z, clamp_scale), act_relu2(hv.w, clamp_scale)};
+            if (d.flags & 2) warp_fwht128(v, lane);
+            float sc;
+            uint32_t wh, wl;
+            quant128<X16>(v, sc, wh, wl);
+            int8_t* ap = aq + (size_t)p * (X16 ? 8192 : 4096);
+            *reinterpret_cast<uint32_t*>(ap + chunk * 128 + lane * 4) = wh;
+            if constexpr (X16) *reinterpret_cast<uint32_t*>(ap + 4096 + chunk * 128 + lane * 4) = wl;
+            if (lane == 0) asc[(size_t)p * 32 + chunk] = sc;
         }
-    }
-    __syncthreads();
-    if (warp == 0) {
-        const float4 hv = *reinterpret_cast<const float4*>(hs + lane * 4);
-        float v[4] = {act_relu2(hv.x, clamp_scale), act_relu2(hv.y, clamp_scale), act_relu2(hv.z, clamp_scale), act_relu2(hv.w, clamp_scale)};
-        if (d.flags & 2) warp_fwht128(v, lane);
-        float sc;
-        uint32_t wh, wl;
-        quant128<X16>(v, sc, wh, wl);
-        int8_t* ap = aq + (size_t)p * (X16 ? 8192 : 4096);
-        *reinterpret_cast<uint32_t*>(ap + chunk * 128 + lane * 4) = wh;
-        if constexpr (X16) *reinterpret_cast<uint32_t*>(ap + 4096 + chunk * 128 + lane * 4) = wl;
-        if (lane == 0) asc[(size_t)p * 32 + chunk] = sc;
+        __syncthreads();
     }
 }
 
@@ -388,55 +391,64 @@ __device__ __forceinline__ void w2_mx_mul(int i0, int lane, const int8_t* xq, co
 template <int RW, bool X16>
 __global__ void __launch_bounds__(256) k_w2q(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
                                              const int8_t* __restrict__ aq, const float* __restrict__ asc, const uint8_t* __restrict__ e8p,
-                                             float* __restrict__ y) {
+                                             float* __restrict__ y, int np) {
     constexpr int ROWS = 768, COLS = 4096;
     __shared__ __align__(16) int8_t xq[COLS];
     __shared__ __align__(16) int8_t xr[X16 ? COLS : 16];
     __shared__ float xsc[32];
     __shared__ __align__(16) uint32_t lut[4096];
-    const int p = pl ? pl[blockIdx.y] : blockIdx.y;
-    const ExpDesc d = tab[ids[p]];
-    if (d.base == nullptr) return;  // see k_w1q
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    if (d.c2 == DC_S3) init_s3_lut(lut);
     const int r0 = blockIdx.x * (8 * RW) + warp * RW;
-    // sp-micro: MXFP4 words of the first half of the rows are requested before the activation is staged and the barrier is passed
-    const bool mx = d.c2 == DC_MX;
-    uint32_t wa[RW][8], ea[RW][8];
-    if (mx) w2_mx_load<RW>(d, r0, lane, 0, wa, ea);
-    const int8_t* ap = aq + (size_t)p * (X16 ? 8192 : 4096);
-    *reinterpret_cast<uint4*>(xq + threadIdx.x * 16) = *reinterpret_cast<const uint4*>(ap + threadIdx.x * 16);
-    if constexpr (X16) *reinterpret_cast<uint4*>(xr + threadIdx.x * 16) = *reinterpret_cast<const uint4*>(ap + 4096 + threadIdx.x * 16);
-    if (threadIdx.x < 32) xsc[threadIdx.x] = asc[(size_t)p * 32 + threadIdx.x];
-    __syncthreads();
-    float acc[RW];
-    #pragma unroll
-    for (int j = 0; j < RW; ++j) acc[j] = 0.f;
-    if (mx) {
-        uint32_t wb[RW][8], eb[RW][8];
-        w2_mx_load<RW>(d, r0, lane, 8, wb, eb);  // second half in flight while the first is multiplied
-        w2_mx_mul<RW, X16>(0, lane, xq, xr, xsc, wa, ea, acc);
-        w2_mx_mul<RW, X16>(8, lane, xq, xr, xsc, wb, eb, acc);
-    } else if (d.c2 == DC_E8P) w2_rows<DC_E8P, RW, X16>(d, r0, lane, xq, xr, xsc, e8p, lut, acc);
-    else w2_rows<DC_S3, RW, X16>(d, r0, lane, xq, xr, xsc, e8p, lut, acc);
-    #pragma unroll
-    for (int j = 0; j < RW; ++j) {
-        const float v = warp_sum(acc[j]);
-        if (lane == 0) y[(size_t)p * ROWS + r0 + j] = v;
+    for (int py = blockIdx.y; py < np; py += gridDim.y) {
+        const int p = pl ? pl[py] : py;
+        const ExpDesc d = tab[ids[p]];
+        if (d.base == nullptr) continue;  // see k_w1q
+        if (d.c2 == DC_S3) init_s3_lut(lut);
+        // sp-micro: MXFP4 words of the first half of the rows are requested before the activation is staged and the barrier is passed
+        const bool mx = d.c2 == DC_MX;
+        uint32_t wa[RW][8], ea[RW][8];
+        if (mx) w2_mx_load<RW>(d, r0, lane, 0, wa, ea);
+        const int8_t* ap = aq + (size_t)p * (X16 ? 8192 : 4096);
+        *reinterpret_cast<uint4*>(xq + threadIdx.x * 16) = *reinterpret_cast<const uint4*>(ap + threadIdx.x * 16);
+        if constexpr (X16) *reinterpret_cast<uint4*>(xr + threadIdx.x * 16) = *reinterpret_cast<const uint4*>(ap + 4096 + threadIdx.x * 16);
+        if (threadIdx.x < 32) xsc[threadIdx.x] = asc[(size_t)p * 32 + threadIdx.x];
+        __syncthreads();
+        float acc[RW];
+        #pragma unroll
+        for (int j = 0; j < RW; ++j) acc[j] = 0.f;
+        if (mx) {
+            uint32_t wb[RW][8], eb[RW][8];
+            w2_mx_load<RW>(d, r0, lane, 8, wb, eb);  // second half in flight while the first is multiplied
+            w2_mx_mul<RW, X16>(0, lane, xq, xr, xsc, wa, ea, acc);
+            w2_mx_mul<RW, X16>(8, lane, xq, xr, xsc, wb, eb, acc);
+        } else if (d.c2 == DC_E8P) w2_rows<DC_E8P, RW, X16>(d, r0, lane, xq, xr, xsc, e8p, lut, acc);
+        else w2_rows<DC_S3, RW, X16>(d, r0, lane, xq, xr, xsc, e8p, lut, acc);
+        #pragma unroll
+        for (int j = 0; j < RW; ++j) {
+            const float v = warp_sum(acc[j]);
+            if (lane == 0) y[(size_t)p * ROWS + r0 + j] = v;
+        }
+        __syncthreads();
     }
 }
 
 // mode: g_expert_mode (kbench: 1 = first matrix only, 2 = second only); i8: 1 = int8 activations, 2 = 16-bit (two int8 planes)
 inline void launch_pairs_q(const ExpDesc* tab, const int* ids, const int* pl, int np, int K10, float clamp_scale, const uint8_t* e8p,
                            ExpertScratch& sc, cudaStream_t st, int mode, int i8) {
+    int gy = np;
+    if (np > 1 && np <= 128) {
+        static const int gy_env = std::getenv("NCX_PAIR_GY") ? std::atoi(std::getenv("NCX_PAIR_GY")) : 0;
+        const int cap = gy_env > 0 ? gy_env : (np <= 12 ? 4 : (np <= 24 ? 6 : (np <= 48 ? 8 : 12)));
+        gy = std::min(np, std::max(1, cap));
+    }
     if (mode != 2) {
-        if (i8 >= 2) k_w1q<true><<<dim3(4096 / 128, np), 256, 0, st>>>(tab, ids, pl, sc.z, e8p, K10, clamp_scale, sc.aq, sc.as);
-        else k_w1q<false><<<dim3(4096 / 128, np), 256, 0, st>>>(tab, ids, pl, sc.z, e8p, K10, clamp_scale, sc.aq, sc.as);
+        if (i8 >= 2) k_w1q<true><<<dim3(4096 / 128, gy), 256, 0, st>>>(tab, ids, pl, sc.z, e8p, K10, clamp_scale, sc.aq, sc.as, np);
+        else k_w1q<false><<<dim3(4096 / 128, gy), 256, 0, st>>>(tab, ids, pl, sc.z, e8p, K10, clamp_scale, sc.aq, sc.as, np);
     }
     if (g_probe) g_probe("x_w1");
     if (mode != 1) {
-        if (i8 >= 2) k_w2q<2, true><<<dim3(768 / 16, np), 256, 0, st>>>(tab, ids, pl, sc.aq, sc.as, e8p, sc.y);
-        else k_w2q<2, false><<<dim3(768 / 16, np), 256, 0, st>>>(tab, ids, pl, sc.aq, sc.as, e8p, sc.y);
+        if (i8 >= 2) k_w2q<2, true><<<dim3(768 / 16, gy), 256, 0, st>>>(tab, ids, pl, sc.aq, sc.as, e8p, sc.y, np);
+        else k_w2q<2, false><<<dim3(768 / 16, gy), 256, 0, st>>>(tab, ids, pl, sc.aq, sc.as, e8p, sc.y, np);
     }
 }
 

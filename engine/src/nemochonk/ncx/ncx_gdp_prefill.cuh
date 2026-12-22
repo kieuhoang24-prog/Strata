@@ -571,31 +571,33 @@ __global__ void __launch_bounds__(128, 2) k_gdp_wy_prep_c16(
 // Stage 2: Ultra-fast BF16 Tensor-Core chunkwise state scan (C = 16 tokens/step, grid(H, 8) = 192 blocks x 128 threads).
 // Zero Gram, zero triangular solve, 100% symmetric 4-warp BF16 m16n8k16 MMAs (only 14 MMAs/warp per 16 tokens = 0.875 MMAs/token!).
 // SMEM = ~20.5 KiB -> 4 CTAs/SM on sm_80/86/89/120! Persistent state S^T[128,8] kept in full FP32 registers (st_acc[2][4]).
-__global__ void __launch_bounds__(128, 4) k_gdp_wy_scan_c16(
+__global__ void __launch_bounds__(256, 2) k_gdp_wy_scan_c16(
     const uint8_t* __restrict__ ws_base,
     float* __restrict__ ssm_state,
     __nv_bfloat16* __restrict__ out,
     int t_base, int T, int sub_chunks, int H) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     const int h = blockIdx.x;
-    const int dv0 = blockIdx.y * 8;
+    const int dv0 = blockIdx.y * 16;
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
+    const int wid4 = wid & 3;
+    const int dvg = wid >> 2;
     const int lane = tid & 31;
     const int r = lane >> 2;
     const int c = lane & 3;
 
-    __shared__ __align__(16) __nv_bfloat16 sMat[64][136];  // W[48,128] + Q_eff[16,128], then K_end[48,128] (17.4 KiB)
-    __shared__ __align__(16) __nv_bfloat16 sS[8][136];     // BF16 mirror of S[dv0..dv0+7][0..127] (2.1 KiB)
-    __shared__ __align__(16) __nv_bfloat16 sU[8][56];      // U[8,48] padded to 56 (0.9 KiB)
+    __shared__ __align__(16) __nv_bfloat16 sMat[64][136];  // W[48,128] + Q_eff[16,128], then K_end[48,128]
+    __shared__ __align__(16) __nv_bfloat16 sS[16][136];    // BF16 mirror of S[dv0..dv0+15][0..127]
+    __shared__ __align__(16) __nv_bfloat16 sU[16][56];     // U[16,48] padded to 56
 
     float* head_state = ssm_state + (size_t)h * 64 * 128;
     float st_acc[2][4];
     #pragma unroll
     for (int t = 0; t < 2; ++t) {
-        const int dk0 = wid * 32 + t * 16 + r;
+        const int dk0 = wid4 * 32 + t * 16 + r;
         const int dk1 = dk0 + 8;
-        const int dvc0 = 2 * c, dvc1 = dvc0 + 1;
+        const int dvc0 = dvg * 8 + 2 * c, dvc1 = dvc0 + 1;
         st_acc[t][0] = head_state[(size_t)(dv0 + dvc0) * 128 + dk0];
         st_acc[t][1] = head_state[(size_t)(dv0 + dvc1) * 128 + dk0];
         st_acc[t][2] = head_state[(size_t)(dv0 + dvc0) * 128 + dk1];
@@ -619,15 +621,15 @@ __global__ void __launch_bounds__(128, 4) k_gdp_wy_scan_c16(
         const __nv_bfloat16* ws_O0   = reinterpret_cast<const __nv_bfloat16*>(cws + WY_O0_OFF);
         const float g_tot            = *reinterpret_cast<const float*>(cws + WY_GTOT_OFF);
 
-        // 1. Coalesced 8-bf16 (uint4) copy of W[48,128] + Q_eff[16,128] -> sMat[0..63] (16 rows/warp, 1 uint4/lane for 2 rows)
-        for (int row = wid; row < 64; row += 4) {
+        // 1. Coalesced 8-bf16 (uint4) copy of W[48,128] + Q_eff[16,128] -> sMat[0..63] (shared by both 8-dv groups)
+        for (int row = wid; row < 64; row += 8) {
             const __nv_bfloat16* src = (row < 48) ? (ws_W + row * 128 + lane * 4) : (ws_Qeff + (row - 48) * 128 + lane * 4);
             *reinterpret_cast<uint2*>(&sMat[row][lane * 4]) = *reinterpret_cast<const uint2*>(src);
         }
         __syncthreads();
 
-        // 2. 4-warp symmetric BF16 m16n8k16 projection (8 MMAs/warp!): Warps 0..2 compute W @ S^T, Warp 3 computes Q_eff @ S^T
-        const int m0 = wid * 16;
+        // 2. 8-warp symmetric BF16 m16n8k16 projection: each 4-warp group covers its 8 dv rows (W rows 0..47 + Q_eff 48..63)
+        const int m0 = wid4 * 16;
         float d0[4] = {0.f, 0.f, 0.f, 0.f};
         #pragma unroll
         for (int k0 = 0; k0 < 128; k0 += 16) {
@@ -636,13 +638,13 @@ __global__ void __launch_bounds__(128, 4) k_gdp_wy_scan_c16(
             a[1] = *reinterpret_cast<const uint32_t*>(&sMat[m0 + r + 8][k0 + 2 * c]);
             a[2] = *reinterpret_cast<const uint32_t*>(&sMat[m0 + r + 0][k0 + 2 * c + 8]);
             a[3] = *reinterpret_cast<const uint32_t*>(&sMat[m0 + r + 8][k0 + 2 * c + 8]);
-            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sS[r][k0 + 2 * c]);
-            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sS[r][k0 + 2 * c + 8]);
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sS[dvg * 8 + r][k0 + 2 * c]);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sS[dvg * 8 + r][k0 + 2 * c + 8]);
             mma_m16n8k16_bf16(d0, a, b0, b1);
         }
 
-        if (wid == 3) {
-            const int dvc0 = 2 * c, dvc1 = dvc0 + 1;
+        if (wid4 == 3) {
+            const int dvc0 = dvg * 8 + 2 * c, dvc1 = dvc0 + 1;
             if (r < tc) {
                 const size_t ob = ((size_t)(t0 + r) * H + h) * 64 + dv0;
                 out[ob + dvc0] = f2bf_u(bf2f_u(ws_O0[r * 64 + dv0 + dvc0]) + d0[0]);
@@ -655,7 +657,7 @@ __global__ void __launch_bounds__(128, 4) k_gdp_wy_scan_c16(
             }
         } else {
             const int i0 = m0 + r, i1 = i0 + 8;
-            const int dvc0 = 2 * c, dvc1 = dvc0 + 1;
+            const int dvc0 = dvg * 8 + 2 * c, dvc1 = dvc0 + 1;
             sU[dvc0][i0] = (i0 < mc) ? f2bf_u(bf2f_u(ws_U0[i0 * 64 + dv0 + dvc0]) - d0[0]) : f2bf_u(0.f);
             sU[dvc1][i0] = (i0 < mc) ? f2bf_u(bf2f_u(ws_U0[i0 * 64 + dv0 + dvc1]) - d0[1]) : f2bf_u(0.f);
             sU[dvc0][i1] = (i1 < mc) ? f2bf_u(bf2f_u(ws_U0[i1 * 64 + dv0 + dvc0]) - d0[2]) : f2bf_u(0.f);
@@ -664,7 +666,7 @@ __global__ void __launch_bounds__(128, 4) k_gdp_wy_scan_c16(
         __syncthreads();
 
         // 3. Copy K_end[48,128] -> sMat[0..47]
-        for (int row = wid; row < 48; row += 4) {
+        for (int row = wid; row < 48; row += 8) {
             *reinterpret_cast<uint2*>(&sMat[row][lane * 4]) = *reinterpret_cast<const uint2*>(ws_Kend + row * 128 + lane * 4);
         }
         __syncthreads();
@@ -677,11 +679,11 @@ __global__ void __launch_bounds__(128, 4) k_gdp_wy_scan_c16(
         }
         #pragma unroll
         for (int k0 = 0; k0 < 48; k0 += 16) {
-            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sU[r][k0 + 2 * c]);
-            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sU[r][k0 + 2 * c + 8]);
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sU[dvg * 8 + r][k0 + 2 * c]);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sU[dvg * 8 + r][k0 + 2 * c + 8]);
             #pragma unroll
             for (int t = 0; t < 2; ++t) {
-                const int dk0 = wid * 32 + t * 16 + r;
+                const int dk0 = wid4 * 32 + t * 16 + r;
                 const int dk1 = dk0 + 8;
                 uint32_t a[4];
                 a[0] = (uint32_t)__bfloat16_as_ushort(sMat[k0 + 2 * c + 0][dk0]) |
@@ -697,9 +699,9 @@ __global__ void __launch_bounds__(128, 4) k_gdp_wy_scan_c16(
         }
         #pragma unroll
         for (int t = 0; t < 2; ++t) {
-            const int dk0 = wid * 32 + t * 16 + r;
+            const int dk0 = wid4 * 32 + t * 16 + r;
             const int dk1 = dk0 + 8;
-            const int dvc0 = 2 * c, dvc1 = dvc0 + 1;
+            const int dvc0 = dvg * 8 + 2 * c, dvc1 = dvc0 + 1;
             sS[dvc0][dk0] = f2bf_u(st_acc[t][0]);
             sS[dvc1][dk0] = f2bf_u(st_acc[t][1]);
             sS[dvc0][dk1] = f2bf_u(st_acc[t][2]);
@@ -710,9 +712,9 @@ __global__ void __launch_bounds__(128, 4) k_gdp_wy_scan_c16(
 
     #pragma unroll
     for (int t = 0; t < 2; ++t) {
-        const int dk0 = wid * 32 + t * 16 + r;
+        const int dk0 = wid4 * 32 + t * 16 + r;
         const int dk1 = dk0 + 8;
-        const int dvc0 = 2 * c, dvc1 = dvc0 + 1;
+        const int dvc0 = dvg * 8 + 2 * c, dvc1 = dvc0 + 1;
         head_state[(size_t)(dv0 + dvc0) * 128 + dk0] = st_acc[t][0];
         head_state[(size_t)(dv0 + dvc1) * 128 + dk0] = st_acc[t][1];
         head_state[(size_t)(dv0 + dvc0) * 128 + dk1] = st_acc[t][2];
@@ -1111,7 +1113,7 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
             const int t_base = ch0 * 16;
             k_gdp_wy_prep_c16<<<dim3(sc, H), 128, 0, st>>>(d_fused, A_log, dt_bias, reinterpret_cast<uint8_t*>(wy_ws), t_base, T, H, decay_lower_bound);
             if (gdp_time) cudaEventRecord(gte[2], st);
-            k_gdp_wy_scan_c16<<<dim3(H, 8), 128, 0, st>>>(reinterpret_cast<const uint8_t*>(wy_ws), ssm, d_o, t_base, T, sc, H);
+            k_gdp_wy_scan_c16<<<dim3(H, 4), 256, 0, st>>>(reinterpret_cast<const uint8_t*>(wy_ws), ssm, d_o, t_base, T, sc, H);
             if (gdp_time) cudaEventRecord(gte[3], st);
         }
     } else if ((scan_mode == 0 || scan_mode == 3) && s_sm_major[dev] >= 8) {

@@ -1818,4 +1818,17 @@ void launch_filter_logits(const float* logits, int vocab, const float* d_max_val
     k_filter_logits<<<256, 256, 0, st>>>(logits, vocab, d_max_val, offset, d_cnt, d_out, max_out);
 }
 
+void ncx_s3_lut_init() {
+    uint32_t h[4096];
+    for (int i = 0; i < 4096; ++i) {
+        uint32_t w = 0;
+        for (int k = 0; k < 4; ++k) {
+            const int q = ((i >> (2 * k)) & 3) + 4 * ((i >> (8 + k)) & 1);
+            w |= (uint32_t)((2 * q - 7) & 255) << (8 * k);
+        }
+        h[i] = w;
+    }
+    cudaMemcpyToSymbol(sm86q::g_s3_lut, h, sizeof(h));
+}
+
 }  // namespace ncx

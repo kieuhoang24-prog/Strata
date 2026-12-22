@@ -89,6 +89,7 @@ __device__ __forceinline__ float i2f_fast(int v) {
 }
 
 // S3_K table: index = (low 8 bits: 4 two-bit fields) | (4 high bits) << 8 -> 4 signed bytes 2q-7, q = field + 4 * highbit
+__device__ __align__(16) uint32_t g_s3_lut[4096];  // built once per device by ncx_s3_lut_init(); read via the L1/read-only cache
 __device__ __forceinline__ void init_s3_lut(uint32_t* lut) {
     for (int i = threadIdx.x; i < 4096; i += blockDim.x) {
         uint32_t w = 0;
@@ -114,8 +115,8 @@ __device__ __forceinline__ int unit_int(const SbRaw& r, int x0, int x1, const ui
         return d - 2 * n;
     } else {
         const uint32_t i0 = (r.a & 0xFFu) | ((r.b & 0xFu) << 8), i1 = ((r.a >> 8) & 0xFFu) | ((r.b >> 4) << 8);
-        int s = __dp4a((int)lut[i0], x0, 0);
-        return __dp4a((int)lut[i1], x1, s);
+        int s = __dp4a((int)__ldg(lut + i0), x0, 0);
+        return __dp4a((int)__ldg(lut + i1), x1, s);
     }
 }
 template <int C, bool X16>
@@ -210,7 +211,7 @@ __global__ void __launch_bounds__(256) k_w1q(const ExpDesc* __restrict__ tab, co
     __shared__ __align__(16) int8_t xr[X16 ? COLS : 16];
     __shared__ float xsc[6];
     __shared__ __align__(16) float hs[128];
-    __shared__ __align__(16) uint32_t lut[4096];
+    const uint32_t* lut = g_s3_lut;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int chunk = blockIdx.x;
     for (int py = blockIdx.y; py < np; py += gridDim.y) {
@@ -218,7 +219,6 @@ __global__ void __launch_bounds__(256) k_w1q(const ExpDesc* __restrict__ tab, co
         const int t = p / K10;
         const ExpDesc d = tab[ids[p]];
         if (d.base == nullptr) continue;  // sp-moe: expert not in the pool (device-side residency table): another launch computes this pair
-        if (d.c1 == DC_S3) init_s3_lut(lut);
         // sp-micro: MXFP4 weights do not depend on the activation: request group 0 now, so its DRAM latency overlaps the prologue below
         const bool mx = d.c1 == DC_MX;
         uint32_t wvn[4][3], evn[4][3];
@@ -396,14 +396,13 @@ __global__ void __launch_bounds__(256) k_w2q(const ExpDesc* __restrict__ tab, co
     __shared__ __align__(16) int8_t xq[COLS];
     __shared__ __align__(16) int8_t xr[X16 ? COLS : 16];
     __shared__ float xsc[32];
-    __shared__ __align__(16) uint32_t lut[4096];
+    const uint32_t* lut = g_s3_lut;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r0 = blockIdx.x * (8 * RW) + warp * RW;
     for (int py = blockIdx.y; py < np; py += gridDim.y) {
         const int p = pl ? pl[py] : py;
         const ExpDesc d = tab[ids[p]];
         if (d.base == nullptr) continue;  // see k_w1q
-        if (d.c2 == DC_S3) init_s3_lut(lut);
         // sp-micro: MXFP4 words of the first half of the rows are requested before the activation is staged and the barrier is passed
         const bool mx = d.c2 == DC_MX;
         uint32_t wa[RW][8], ea[RW][8];

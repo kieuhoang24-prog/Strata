@@ -459,6 +459,14 @@ bool PeerExperts::init(const Pack& pack, int dev0, const std::vector<int>& dev_p
     peers_.clear();
     peers_.resize((size_t)n_peers_);
     for (int r = 0; r < n_peers_; ++r) peers_[(size_t)r].dev = dev_peers[(size_t)r];
+    {   // per-device S3_K decode lookup table used by the expert kernels on every card
+        int saved = -1;
+        cudaGetDevice(&saved);
+        cudaSetDevice(dev0);
+        ncx_s3_lut_init();
+        for (int r = 0; r < n_peers_; ++r) { cudaSetDevice(peers_[(size_t)r].dev); ncx_s3_lut_init(); }
+        if (saved >= 0) cudaSetDevice(saved);
+    }
     sz_ids_ = (size_t)tmax * 10 * 4;
     sz_wts_ = (size_t)tmax * 10 * 4;
     sz_lat_ = (size_t)tmax * 768 * 2;

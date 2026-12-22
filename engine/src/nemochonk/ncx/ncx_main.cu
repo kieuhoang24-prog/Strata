@@ -1508,6 +1508,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     }
 #endif
     CK(cudaSetDevice(0));
+    ncx::ncx_s3_lut_init();
     {
         size_t fb0 = 0, tb0 = 0;
         ncx_mem_info(&fb0, &tb0);

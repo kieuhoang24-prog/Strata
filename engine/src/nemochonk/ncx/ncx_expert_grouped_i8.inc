@@ -134,7 +134,7 @@ __global__ void __launch_bounds__(256) k_i8_w1(const ExpDesc* __restrict__ tab, 
     const int it = blockIdx.x >> 5;
     if (it >= *ng) return;
     extern __shared__ __align__(16) int8_t sm1[];
-    __shared__ __align__(16) uint32_t lut[4096];
+    const uint32_t* lut = sm86q::g_s3_lut;
     int8_t* xh = sm1;
     int8_t* xl = sm1 + (X16 ? PLANE : 0);
     float* xsc = reinterpret_cast<float*>(sm1 + (X16 ? 2 : 1) * PLANE);
@@ -142,7 +142,6 @@ __global__ void __launch_bounds__(256) k_i8_w1(const ExpDesc* __restrict__ tab, 
     const ExpDesc d = tab[wl_e[it]];
     if (d.base == nullptr) return;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
-    if (d.c1 == DC_S3) sm86q::init_s3_lut(lut);
     {   // the latents were quantised once per token (k_zq, both with and without the H-transform); here they are only copied
         const int var = d.flags & 1;
         for (int i = threadIdx.x; i < (8 * NT) * 48; i += 256) {
@@ -236,7 +235,7 @@ __global__ void __launch_bounds__(256) k_i8_w2(const ExpDesc* __restrict__ tab, 
     const int rtile = blockIdx.x - it * 6;
     if (it >= *ng) return;
     extern __shared__ __align__(16) int8_t sm2[];
-    __shared__ __align__(16) uint32_t lut[4096];
+    const uint32_t* lut = sm86q::g_s3_lut;
     int8_t* xh = sm2;
     int8_t* xl = sm2 + (X16 ? PLANE : 0);
     float* xsc = reinterpret_cast<float*>(sm2 + (X16 ? 2 : 1) * PLANE);
@@ -245,7 +244,6 @@ __global__ void __launch_bounds__(256) k_i8_w2(const ExpDesc* __restrict__ tab, 
     if (d.base == nullptr) return;
     const uint8_t* base = d.base + d.w2off;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
-    if (d.c2 == DC_S3) sm86q::init_s3_lut(lut);
     const int row0 = rtile * 128 + warp * 16 + g;
     const int ntl = (cnt + 7) >> 3;
     float acc[NT][4];

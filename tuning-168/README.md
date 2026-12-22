@@ -22,3 +22,9 @@ Final measured performance (fresh server, 1M context, BF16 KV, GPU vision, DMTP-
 - Decode: 262 tok/s temp0 none, 182 tok/s xhigh, 262 tok/s temp1.0
 
 Binary must be named with a `strata-nemochonk` prefix (for Control vision detection), e.g. `~/Strata/bin/strata-nemochonk-cvec`.
+
+## systemd user service
+Installed as `~/.config/systemd/user/strata-nemochonk.service`, enabled for `default.target` (user linger is on).
+The service is not started by enabling; it starts on next boot or with:
+`systemctl --user start strata-nemochonk.service`
+The start/stop helper scripts delegate to systemctl when the unit exists.

@@ -1,0 +1,20 @@
+[Unit]
+Description=Strata NemoChonk Compact + NCV1 cvec (1M context, 2x RTX 3090)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=/home/rdpuser/.local/share/strata/components/control/0.1.87
+ExecStart=/home/rdpuser/.local/share/strata/components/control/0.1.87/python/bin/python3.12 -m serve.server --engine strata --config /home/rdpuser/.local/state/strata/launch/nemochonk-uncensored.json --host 192.168.5.168 --port 8080 --parallel 1
+Restart=always
+RestartSec=15
+TimeoutStopSec=30
+KillMode=mixed
+Environment=HOME=/home/rdpuser
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=/usr/local/cuda-13.0/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+[Install]
+WantedBy=default.target

@@ -41,6 +41,9 @@ struct NcxVision {
     bool fp32_activations = true;
     // GPU + fp32_activations: TF32 tensor-core GEMMs (1.8x faster than exact fp32, a little noisier, see above).
     bool allow_tf32 = false;
+    // Lazy GPU weights: validate the pack, then keep only the pack mapping; the encoder weights are uploaded to
+    // the GPU inside encode() and freed again by release_gpu(), so text-only sessions keep that VRAM for hot experts.
+    bool lazy_gpu = false;
 
     bool load(const std::string& vision_pack, bool use_gpu, std::string& err);
     // rgb_chw_normalized: [3, h, w] float, already normalised; h, w multiples of 28.
@@ -50,6 +53,10 @@ struct NcxVision {
     size_t vram_bytes() const;  // weights + scratch held on the GPU
     size_t ram_bytes() const;   // weights + scratch held in host RAM
     bool on_gpu() const;
+    // Lazy GPU only: bytes of GPU weights + decode scratch that will be allocated on demand (0 if not lazy/GPU).
+    size_t gpu_plan_bytes() const;
+    // Lazy GPU only: free the on-demand GPU weights/scratch and let the engine reclaim their VRAM (no-op otherwise).
+    void release_gpu();
     // per-stage times (ms) of the last encode: [0] patch+ln_pre, [1] 30 layers, [2] merger+adapter, [3] total
     double last_ms[4] = {0, 0, 0, 0};
 
@@ -63,6 +70,8 @@ bool ncx_vision_pick_gpu(const std::string& mode, int cuda_device, std::string* 
 // Optional callback invoked (device 0 current) right after the old activation buffer is freed and before a larger one
 // is allocated: lets the engine unmapped hot expert slots to make room for the GPU vision encoder at long context.
 void ncx_vision_set_vram_hook(void (*fn)(size_t bytes));
+// Optional callback invoked after release_gpu() has freed the on-demand GPU weights/scratch.
+void ncx_vision_set_restore_hook(void (*fn)());
 
 // Load an image file (PNG/JPEG/BMP/... via stb_image), composite alpha on white, resize (bicubic, PIL-style
 // antialiased support when shrinking) to target_h x target_w and normalise with the Pixtral/CLIP mean/std.

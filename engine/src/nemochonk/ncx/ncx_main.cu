@@ -350,6 +350,8 @@ struct Tier {
     cudaEvent_t stage_ev[NSTAGE] = {};
     bool stage_used[NSTAGE] = {};
     int stage_cur = 0;
+    struct EvictedHot { int slot; int g; uint64_t last; };
+    std::vector<EvictedHot> evicted_hot;  // LIFO stack of slots trimmed by shrink_hot_pool_for_kv (for restore/refill)
 };
 
 // NCX_PP_READAHEAD=1 (default ON for pool prefill): persistent host-only readers filling the pinned staging ring ahead of H2D copies.
@@ -707,6 +709,7 @@ struct Engine {
     void setup_experts_peer();
     bool ensure_kv_for(int tokens);
     void ensure_vision_vram(size_t bytes);
+    void restore_after_vision();
     void shrink_hot_pool_for_kv(size_t want_free);
     void restore_hot_pool_after_kv();
     int cpu_threads = -1, cpu_admit = 3;
@@ -1970,8 +1973,8 @@ void Engine::alloc_row_scratch(size_t T) {
     d_latent = dalloc<bf16>(T * LAT);
     d_zroute = dalloc<bf16>(T * LAT);
     d_znorm = dalloc<bf16>(T * LAT);
-    xs.zp = dalloc<float>(T * LAT);
-    xs.zh = dalloc<float>(T * LAT);
+    xs.zp = skip_xs_ha ? nullptr : dalloc<float>(T * LAT);
+    xs.zh = skip_xs_ha ? nullptr : dalloc<float>(T * LAT);
     if (alias_mix_exp) {
         // When shortcut_overlap is off (or in pp_begin where T > 8), mixer + shared/dense intermediates and routed-expert
         // intermediates never execute concurrently on `st`. Note xs.y stays outside the alias on steady decode scratch so
@@ -1994,8 +1997,8 @@ void Engine::alloc_row_scratch(size_t T) {
             d_latent = dalloc<bf16>(T * LAT);
             d_zroute = dalloc<bf16>(T * LAT);
             d_znorm = dalloc<bf16>(T * LAT);
-            xs.zp = dalloc<float>(T * LAT);
-            xs.zh = dalloc<float>(T * LAT);
+            xs.zp = skip_xs_ha ? nullptr : dalloc<float>(T * LAT);
+            xs.zh = skip_xs_ha ? nullptr : dalloc<float>(T * LAT);
             if (!pp_aliasing) xs.y = dalloc<float>(T * TOPK * LAT);
         } else {
             arena_used = after_perm;
@@ -2687,30 +2690,27 @@ void Engine::shrink_hot_pool_for_kv(size_t want_free) {
     const size_t old_mapped = pool_arena.mapped_bytes();
     const size_t scratch_end = (size_t)tier.nscratch * tier.slot_bytes;
     const int min_keep = std::min(tier.nhot_active, 2);
+    auto evict_slot = [&](int sl) {
+        const int g = tier.slot_g[(size_t)sl];
+        if (g < 0) return;
+        tier.evicted_hot.push_back({sl, g, tier.last[(size_t)sl]});
+        tier.res[(size_t)g] = -1;
+        tier.slot_g[(size_t)sl] = -1;
+        tier.last[(size_t)sl] = 0;
+        tab_dirty[(size_t)(g / NEXP)] = 1;
+    };
     int nh = tier.nhot_active;
     while (nh > min_keep) {
         const size_t cur_end = tier.slot_off[(size_t)nh - 1] + tier.slot_cap[(size_t)nh - 1];
         if (old_mapped > cur_end && old_mapped - cur_end >= want_free) break;
         --nh;
-        const int g = tier.slot_g[(size_t)nh];
-        if (g >= 0) {
-            tier.res[(size_t)g] = -1;
-            tier.slot_g[(size_t)nh] = -1;
-            tier.last[(size_t)nh] = 0;
-            tab_dirty[(size_t)(g / NEXP)] = 1;
-        }
+        evict_slot(nh);
     }
     size_t new_end = nh > 0 ? (tier.slot_off[(size_t)nh - 1] + tier.slot_cap[(size_t)nh - 1]) : scratch_end;
     if (old_mapped <= new_end || old_mapped - new_end < want_free) {
         while (nh > 0) {
             --nh;
-            const int g = tier.slot_g[(size_t)nh];
-            if (g >= 0) {
-                tier.res[(size_t)g] = -1;
-                tier.slot_g[(size_t)nh] = -1;
-                tier.last[(size_t)nh] = 0;
-                tab_dirty[(size_t)(g / NEXP)] = 1;
-            }
+            evict_slot(nh);
         }
         new_end = scratch_end;
     }
@@ -2730,13 +2730,48 @@ void Engine::shrink_hot_pool_for_kv(size_t want_free) {
 void Engine::restore_hot_pool_after_kv() {
     if (!pool_elastic || tier.nhot_active >= tier.nhot) return;
     const size_t mapped = pool_arena.grow_to(pool_arena.reserved_bytes());
-    int nh = tier.nhot_active;
+    const int old_nh = tier.nhot_active;
+    int nh = old_nh;
     while (nh < tier.nhot && tier.slot_off[(size_t)nh] + tier.slot_cap[(size_t)nh] <= mapped) ++nh;
-    if (nh > tier.nhot_active) {
+    if (nh > old_nh) {
         std::fprintf(stderr, "[kv] elastic pool restore: hot slots %d -> %d (pool mapped %.2f GiB)\n",
-                     tier.nhot_active, nh, mapped / 1073741824.0);
+                     old_nh, nh, mapped / 1073741824.0);
         tier.nhot_active = nh;
+        int refilled = 0;
+        for (int sl = old_nh; sl < nh; ++sl) {
+            // Find the saved eviction record for this slot (normally at the top of the stack).
+            size_t hit = tier.evicted_hot.size();
+            for (size_t k = tier.evicted_hot.size(); k-- > 0;) {
+                if (tier.evicted_hot[k].slot != sl) continue;
+                hit = k;
+                break;
+            }
+            if (hit == tier.evicted_hot.size()) continue;
+            const auto ev = tier.evicted_hot[hit];
+            tier.evicted_hot.erase(tier.evicted_hot.begin() + (long)hit);
+            if (tier.slot_g[(size_t)sl] >= 0) continue;
+            fetch_expert(ev.g, sl, st);
+            tier.res[(size_t)ev.g] = sl;
+            tier.slot_g[(size_t)sl] = ev.g;
+            tier.last[(size_t)sl] = ev.last;
+            tab_dirty[(size_t)(ev.g / NEXP)] = 1;
+            ++refilled;
+        }
+        if (refilled) {
+            CK(cudaStreamSynchronize(st));
+            if (d_tab_all) {
+                for (size_t sl = 0; sl < tab_dirty.size(); ++sl)
+                    if (tab_dirty[sl]) tab_flush((int)sl);
+                CK(cudaStreamSynchronize(st));
+            }
+            std::fprintf(stderr, "[kv] elastic pool refilled %d hot experts from RAM\n", refilled);
+        }
     }
+}
+
+void Engine::restore_after_vision() {
+    if (!pool_elastic || pp_on) return;
+    restore_hot_pool_after_kv();
 }
 
 bool Engine::ensure_kv_for(int tokens) {
@@ -4700,6 +4735,9 @@ static Engine* g_vision_engine = nullptr;
 static void ncx_engine_vision_vram_hook(size_t bytes) {
     if (g_vision_engine) g_vision_engine->ensure_vision_vram(bytes);
 }
+static void ncx_engine_vision_restore_hook() {
+    if (g_vision_engine) g_vision_engine->restore_after_vision();
+}
 
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n"); return 1; }
@@ -4862,6 +4900,7 @@ int main(int argc, char** argv) {
     Engine e;
     g_vision_engine = &e;
     ncx_vision_set_vram_hook(ncx_engine_vision_vram_hook);
+    ncx_vision_set_restore_hook(ncx_engine_vision_restore_hook);
     e.taps_dir = taps;
     e.cvec_file = cvec_file;
     e.cvec_scale = cvec_scale_arg;
@@ -4895,6 +4934,7 @@ int main(int argc, char** argv) {
     }
     e.want_hist = (cmd == "serve" && spec_arg != 0) || cmd == "spec2" || !dmtp_path.empty();  // load_dmtp allocates history even with --spec 0
     NcxVision vision_enc;
+    vision_enc.lazy_gpu = std::getenv("NCXV_LAZY_GPU") && std::atoi(std::getenv("NCXV_LAZY_GPU")) != 0;
     double vision_load_s = 0;
     {
         // owner rule: the vision encoder runs on the CPU below 24 GB of VRAM (22 GiB cut: a 24 GB card reports ~23.5 GiB), on the GPU above
@@ -4913,12 +4953,18 @@ int main(int argc, char** argv) {
             vision_load_s = now_s() - tl;
             ncx_mem_info(&vf1, &vt1);
             if (vision_enc.on_gpu()) {
-                e.vision_loaded_gpu = true;
-                const size_t vused = std::max(vf0 > vf1 ? vf0 - vf1 : (size_t)0, vision_enc.vram_bytes());
-                e.vision_gib_plan = (double)vused / 1073741824.0;
+                if (vision_enc.lazy_gpu) {
+                    e.vision_loaded_gpu = false;
+                    e.vision_gib_plan = 0.0;
+                } else {
+                    e.vision_loaded_gpu = true;
+                    const size_t vused = std::max(vf0 > vf1 ? vf0 - vf1 : (size_t)0, vision_enc.vram_bytes());
+                    e.vision_gib_plan = (double)vused / 1073741824.0;
+                }
             }
             if (cmd == "serve")
-                std::fprintf(stderr, "[ncx] vision encoder on %s: VRAM %.2f GiB, RAM %.2f GiB (%.1fs)\n", vision_enc.on_gpu() ? "GPU" : "CPU", vision_enc.vram_bytes() / 1073741824.0, vision_enc.ram_bytes() / 1073741824.0, vision_load_s);
+                std::fprintf(stderr, "[ncx] vision encoder on %s%s: VRAM %.2f GiB, RAM %.2f GiB (%.1fs)\n", vision_enc.on_gpu() ? "GPU" : "CPU", vision_enc.lazy_gpu ? " (lazy weights)" : "",
+                             (vision_enc.lazy_gpu ? vision_enc.gpu_plan_bytes() : vision_enc.vram_bytes()) / 1073741824.0, vision_enc.ram_bytes() / 1073741824.0, vision_load_s);
         } else if (!vision_pack.empty() && vision_gpu) {
             e.vision_gib_plan = 1.9;
         }

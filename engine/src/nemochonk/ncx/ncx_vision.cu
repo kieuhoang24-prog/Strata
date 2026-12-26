@@ -38,6 +38,7 @@ static inline rocblas_status cublasGemmStridedBatchedEx(
 #include <cstring>
 
 static void (*g_vision_vram_hook)(size_t) = nullptr;
+static void (*g_vision_restore_hook)() = nullptr;
 
 namespace {
 
@@ -469,9 +470,16 @@ void GpuVision::ncxv_f32_to_bf16(const float* a, bf16* b, size_t cnt) { k_f32_to
 // front end
 // ------------------------------------------------------------------------------------------------
 void ncx_vision_set_vram_hook(void (*fn)(size_t)) { g_vision_vram_hook = fn; }
+void ncx_vision_set_restore_hook(void (*fn)()) { g_vision_restore_hook = fn; }
 
 struct NcxVisionImpl {
     bool gpu = false;
+    bool lazy = false;
+    bool fp32_acts = true;
+    bool tf32 = false;
+    int dev = 0;
+    size_t plan_bytes = 0;
+    std::unique_ptr<ncx::Pack> pk;
     std::unique_ptr<GpuVision> g;
     std::unique_ptr<ncxv::CpuVision> c;
 };
@@ -482,27 +490,46 @@ NcxVision::~NcxVision() {}
 bool NcxVision::load(const std::string& vision_pack, bool use_gpu, std::string& err) {
     err.clear();
     impl.reset(new NcxVisionImpl());
-    ncx::Pack pk;
-    if (!pk.open(vision_pack, err)) return false;
-    if (!pk.find("vision_encoder.patch_conv.weight")) {
+    std::unique_ptr<ncx::Pack> pk(new ncx::Pack());
+    if (!pk->open(vision_pack, err)) return false;
+    if (!pk->find("vision_encoder.patch_conv.weight")) {
         err = "not a Vision pack (no vision_encoder.patch_conv.weight): " + vision_pack;
         return false;
     }
     impl->gpu = use_gpu;
+    impl->lazy = use_gpu && lazy_gpu;
+    impl->fp32_acts = fp32_activations;
+    impl->tf32 = allow_tf32;
+    impl->dev = cuda_device;
     if (use_gpu) {
-        impl->g.reset(new GpuVision());
-        impl->g->dev = cuda_device;
-        impl->g->fp32 = fp32_activations;
-        impl->g->tf32 = allow_tf32;
-        if (!impl->g->load(pk, err)) {
-            impl.reset();
-            return false;
+        if (impl->lazy) {
+            // Validate the pack and measure the exact GPU footprint, then free the weights again.
+            impl->pk = std::move(pk);
+            std::unique_ptr<GpuVision> tmp(new GpuVision());
+            tmp->dev = cuda_device;
+            tmp->fp32 = fp32_activations;
+            tmp->tf32 = allow_tf32;
+            if (!tmp->load(*impl->pk, err)) {
+                impl.reset();
+                return false;
+            }
+            impl->plan_bytes = tmp->weight_bytes;
+            tmp.reset();
+        } else {
+            impl->g.reset(new GpuVision());
+            impl->g->dev = cuda_device;
+            impl->g->fp32 = fp32_activations;
+            impl->g->tf32 = allow_tf32;
+            if (!impl->g->load(*pk, err)) {
+                impl.reset();
+                return false;
+            }
         }
     } else {
         impl->c.reset(new ncxv::CpuVision());
         impl->c->threads = threads;
         impl->c->round_bf16 = !fp32_activations;
-        if (!impl->c->load(pk, err)) {
+        if (!impl->c->load(*pk, err)) {
             impl.reset();
             return false;
         }
@@ -521,11 +548,34 @@ bool NcxVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& ou
         return false;
     }
     grid_h = h / 28, grid_w = w / 28;
+    if (impl->gpu && impl->lazy && !impl->g) {
+        if (g_vision_vram_hook) g_vision_vram_hook(impl->plan_bytes + (512ull << 20));
+        impl->g.reset(new GpuVision());
+        impl->g->dev = impl->dev;
+        impl->g->fp32 = impl->fp32_acts;
+        impl->g->tf32 = impl->tf32;
+        if (!impl->g->load(*impl->pk, err)) {
+            impl->g.reset();
+            return false;
+        }
+    }
     return impl->gpu ? impl->g->encode(chw, h, w, out, last_ms, err) : impl->c->encode(chw, h, w, out, last_ms, err);
+}
+
+size_t NcxVision::gpu_plan_bytes() const {
+    if (!impl || !impl->gpu) return 0;
+    return impl->lazy ? impl->plan_bytes : (impl->g ? impl->g->weight_bytes : 0);
+}
+
+void NcxVision::release_gpu() {
+    if (!impl || !impl->gpu || !impl->lazy) return;
+    if (impl->g) impl->g.reset();
+    if (g_vision_restore_hook) g_vision_restore_hook();
 }
 
 size_t NcxVision::vram_bytes() const {
     if (!impl || !impl->gpu) return 0;
+    if (impl->lazy) return impl->g ? (impl->g->weight_bytes + impl->g->act_bytes) : 0;
     return impl->g->weight_bytes + impl->g->act_bytes;
 }
 size_t NcxVision::ram_bytes() const {

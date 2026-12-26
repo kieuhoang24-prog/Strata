@@ -96,7 +96,9 @@
   "NCX_PEER_RESERVE_MIB": "64",
   "NCX_IDX_TILE": "128",
   "NCX_CPU_EXPERTS": "24",
-  "NCX_CPU_ADMIT": "2"
+  "NCX_CPU_ADMIT": "2",
+  "NCXV_LAZY_GPU": "1",
+  "NCX_MTP_TOPK": "6"
  },
  "engine_ready_s": 760
 }

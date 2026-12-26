@@ -136,3 +136,17 @@ Tested and rejected:
 - CPU threads 16 vs 24 vs default 12: small/noisy; 24+admit2 kept.
 
 Backup of pre-tuning binary/config/unit: /home/rdpuser/Strata-backup/nemochonk-tuning-max-20261226/
+
+
+## Lazy GPU vision + refill + MTP topk6 (2026-12-26)
+
+- New env: NCXV_LAZY_GPU=1, NCX_MTP_TOPK=6. Config also carries CPU_EXPERTS=24, CPU_ADMIT=2, --vram-gib 23.3, tmax 4096.
+- Vision lazy mode (ncx_vision.{hpp,cu} + ncx_serve.inc): startup validates the Vision pack and measures exact GPU bytes, then frees the weights. On an image request, NcxVision::encode calls the engine VRAM hook (plan_bytes + 512 MiB headroom), creates GpuVision from the kept pack mapping, encodes, and serve calls release_gpu() after the image loop. ncx_main restores the pool via ncx_vision_set_restore_hook() -> Engine::restore_after_vision().
+- Engine restore/refill (ncx_main.cu): shrink_hot_pool_for_kv records evicted slots (slot, expert, last) in tier.evicted_hot; restore_hot_pool_after_kv maps the pool back and refills evicted slots from pinned RAM, syncing and flushing tables. Fixes empty hot slots after long-context KV reset and after vision requests.
+- xs.zp/xs.zh are skipped on the Ampere INT8 path (same skip_xs_ha condition as xs.h/xs.a).
+- Live layout: GPU1 22.92 GiB (7389 experts) + GPU0 pool 15.39 GiB (5203 hot + 128 scratch) + pinned RAM 19.29 GiB; 88% VRAM expert coverage. Vision small image 1.34 s; pool shrink to ~4321 during encode and restore 5203 + refill 882 experts after.
+- 1M live test: 1040064 prompt tokens, prefill ~364 s, 877 tokens in 14.08 s, total 380.03 s, finish stop, coherent 5-step answer, unique_ratio 0.949, max 8-gram repeat 1. 1M park: 10,545 MiB in 2.51 s; reset restore+refill 3469 hot experts from RAM; follow-up small request 3.68 s and correct AFTER_1M_OK.
+- Decode realistic 3-prompt medians (base topk10 -> topk6): code 158.8 -> 175.7 tok/s, reasoning-high 178.0 -> 207.1, story temp1 121.6 -> 121.5. Number-prompt temp1 median 219.9 -> 294.0 (noisy high acceptance), none-t0 217.1 -> 245.6. topk8 250.3/253.4/177.6 vs topk6 245.6/294.0/177.1 on count prompt, realistic k6 clearly better; depth6 162.7 code /199.2 reason; window16k 209/222/172; margin0 ~baseline. Chose topk6.
+- Rejected: tmax8192 with lazy vision (pool 4755, 4K 5277 vs 5779, 32K 5604 vs 5616-5669, 520K 131.5 vs 136.8, only +4% long for -9% short; GPU1 needed --vram-gib1 23.4); tmax6144 nonlazy 137.0s vs 143.6; pre-lazy t8k 133.5 vs143.6.
+- Correctness on live binary: math/Burundi/fib/batball/EN/JA/ZH correct; vision small correct; refusal 0/9 refused 9/9 answered; OpenCode smoke LAZY_VISION_OK and final smoke after 1M AFTER_1M_OK.
+- Backup: /home/rdpuser/Strata-backup/nemochonk-lazy-vision-20261226/

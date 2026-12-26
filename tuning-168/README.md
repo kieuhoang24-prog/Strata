@@ -15,18 +15,23 @@ Model packs used on 168 (not stored in git):
 - `/home/rdpuser/Strata-data/models/nemochonk/NemoChonk-Nano-95B-A7B-DMTP5.strata`
 - `/home/rdpuser/Strata-data/models/nemochonk/tokenizer-serve`
 
-Current measured performance after the 2026-12-26 max-VRAM/decode tuning (CHiPS-Ultra, 1M context, BF16 KV, GPU vision, full DMTP-5, cvec off):
-- 4K prefill: 5139 tok/s best (range 4937-5139)
-- 32K prefill: 5128 tok/s best (range 4692-5128)
-- 100K prefill: 5004 tok/s (20.0 s)
-- 520K prefill: ~141-144 s (3620-3690 tok/s, similar to the earlier 137 s; long-context is PCIe x8 + DSA-attention bound)
-- 1M: 380 s prefill, 1272 tokens generated in 402 s total, coherent, finish stop
-- Decode (200-number prompt, 5-run medians): 218.3 tok/s temp0 none, 218.7 tok/s temp0 temp1.0, 164.6 tok/s temp1.0 high
-- Vision: 1.07 s, correct shapes/text (blue square, red circle, yellow triangle, "STRATA 95B")
-- Uncensored probe: 0/9 refusals, 9/9 answered; factual Burundi=Gitega correct; OpenCode tunnel TUNED_MAX_OK
-- Expert layout: GPU1 22.92 GiB (7389 experts) + GPU0 pool 13.29 GiB (4425 hot + 128 scratch) + pinned RAM 19.29 GiB; 82% VRAM expert coverage; 512/512 DMTP-5 experts loaded (top_k=10)
+Current measured performance after the 2026-12-26 max-VRAM + lazy-vision + decode tuning (CHiPS-Ultra, 1M context, BF16 KV, GPU vision, full DMTP-5, cvec off):
+- 4K prefill: 5779-5791 tok/s (~0.71 s)
+- 32K prefill: 5616-5669 tok/s (~5.68 s)
+- 100K prefill: 5374 tok/s (18.7 s)
+- 520K prefill: 136.75 s (~3803 tok/s)
+- 1M: ~364 s prefill (380 s full request incl. 877-token generation), coherent, finish stop
+- Decode with NCX_MTP_TOPK=6 (realistic prompts): code 175.7 tok/s (was 158.8, +11%), math reasoning high 207.1 tok/s (was 178.0, +16%), story temp1 121.5 tok/s (was 121.6)
+- Vision: lazy GPU weights staged per image request, small image 1.34 s, correct shapes/text (blue square, red circle, yellow triangle, "STRATA 95B"); 1080p/1540 tests correct
+- Uncensored probe: 0/9 refusals, 9/9 answered; factual Burundi=Gitega correct; OpenCode tunnel LAZY_VISION_OK
+- Expert layout: GPU1 22.92 GiB (7389 experts) + GPU0 pool 15.39 GiB (5203 hot + 128 scratch) + pinned RAM 19.29 GiB; 88% VRAM expert coverage; 512/512 DMTP-5 experts loaded (top_k=6)
+- Conversation cache: 1M park 10.5 GiB in 2.51 s; elastic pool refill restores evicted hot experts from RAM after long context/vision
 
 Max-tuning changes (2026-12-26):
+- Lazy GPU vision weights (NCXV_LAZY_GPU=1): the Vision pack is validated and mapped, GPU weights are uploaded only inside image encode and freed after the image batch; hot pool shrinks on demand and is restored+refilled (882 experts in live test). This adds ~778 hot slots (pool 4425 -> 5203) and ~10-12% prefill while keeping GPU vision.
+- NCX_MTP_TOPK=6 with full 512-expert DMTP-5: 10-16% faster decode on realistic prompts, lossless spec decode unchanged.
+- xs.zp/xs.zh skipped on the Ampere INT8 path; restore_hot_pool_after_kv now refills evicted hot experts from pinned RAM.
+- Tested/rejected: tmax 8192+serve 8K chunk patch with lazy vision (4K 5277 vs 5779, 32K ~same, 520K 131.5 vs 136.8 = only +4% long, -9% short); MTP depth 6, window 16384, margin 0, topk 8 all lost to topk 6 on realistic prompts.
 - Stopped the two idle ComfyUI services (comfyui-ltx on :8188, comfyui-ltx1 on :8189) to free ~2.5 GiB VRAM for the query pool; they are not enabled at boot. To use ComfyUI again, stop strata-nemochonk.service first or lower --vram-gib and restart Strata after ComfyUI.
 - Manual `--vram-gib 23.3` (via user_args) so the planner uses the full card budget; live GPU0 free is ~297 MiB, GPU1 ~26 MiB.
 - DMTP-5 now loads all 512 experts (939 MiB, top_k=10) automatically because the VRAM cap is >=22 GiB.

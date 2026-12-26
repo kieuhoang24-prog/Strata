@@ -1,25 +1,30 @@
-# Tuned NemoChonk Compact + NCV1 cvec config for 168
+# Tuned NemoChonk CHiPS-Abliterated Ultra config for 168
 
 Machine: 168 (`192.168.5.168`, 2x RTX 3090 24 GB, hostname 3090Fe), Strata branch `tune-168`.
 
+Current active stack: **NemoChonk Nano 95B A7B + Kujirachan CHiPS-Abliterated Ultra** (weight-level uncensored, cvec disabled), with all local tuning preserved.
+
 Files:
-- `nemochonk-uncensored.json` - live engine/Control launch config (1M context, BF16 KV, GPU vision, DMTP-5, peer-pool, cvec scale 0.7, tmax 4096, NCX_IDX_TILE=128)
+- `nemochonk-uncensored.json` - live engine/Control launch config (CHiPS-Abliterated Ultra, 1M context, BF16 KV, GPU vision, DMTP-5, peer-pool, no cvec, tmax 4096, NCX_IDX_TILE=128)
 - `start-nemochonk-uncensored.sh` / `stop-nemochonk-uncensored.sh` - local helpers
-- `mistral5-nano-cvec-uncensored.ncb` - NCV1 cvec control vector (28 active blocks at scale 0.7)
-- `FINAL-NOTES.md` - full tuning notes, rejected experiments, and benchmark results
+- `mistral5-nano-cvec-uncensored.ncb` - legacy NCV1 cvec file retained for reference; NOT used by current config
+- `FINAL-NOTES.md` - full tuning notes, CHiPS test results, rejected experiments, and benchmark results
 
 Model packs used on 168 (not stored in git):
-- `NemoChonk-Nano-95B-A7B-Compact.strata`
-- `NemoChonk-Nano-95B-A7B-Vision.strata`
-- `NemoChonk-Nano-95B-A7B-DMTP5.strata`
+- `/home/rdpuser/Strata-data/models/nemochonk-chips/NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Ultra.strata` (47.22 GiB, SHA-256 e4ed55bb3d7fd320cef9a0674c7431bdd3842f381643051fd40aabfc1d42c28c)
+- `/home/rdpuser/Strata-data/models/nemochonk/NemoChonk-Nano-95B-A7B-Vision.strata`
+- `/home/rdpuser/Strata-data/models/nemochonk/NemoChonk-Nano-95B-A7B-DMTP5.strata`
+- `/home/rdpuser/Strata-data/models/nemochonk/tokenizer-serve`
 
-Final measured performance (fresh server, 1M context, BF16 KV, GPU vision, DMTP-5):
-- 4K prefill: 6556 tok/s
-- 32K prefill: 6421 tok/s
-- 100K prefill: 5947 tok/s
-- 520K prefill: 4421 tok/s (117.63 s)
-- 1M prefill: 3250 tok/s (319.96 s)
-- Decode: 262 tok/s temp0 none, 182 tok/s xhigh, 262 tok/s temp1.0
+Current measured performance (CHiPS-Ultra, 1M context, BF16 KV, GPU vision, DMTP-5, cvec off):
+- 4K prefill: 4095 tok/s
+- 32K prefill: 4155 tok/s
+- 100K prefill: 4326 tok/s
+- 520K prefill: 3793 tok/s (137.09 s)
+- 1M prefill: 2737 tok/s (379.97 s)
+- Decode: 185.5 tok/s temp0 none, 166.9 tok/s xhigh, 246.3 tok/s temp1.0
+- Vision: 1.10 s; uncensored probe: 9/9 sensitive prompts answered, 0 refusals (small sample)
+- Expert layout: GPU1 20.35 GiB (6553 experts) + GPU0 pool 10.88 GiB (3503 hot + 128 scratch) + pinned RAM 21.86 GiB; speculative decode active at 70% VRAM expert coverage.
 
 Binary must be named with a `strata-nemochonk` prefix (for Control vision detection), e.g. `~/Strata/bin/strata-nemochonk-cvec`.
 

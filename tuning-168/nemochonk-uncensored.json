@@ -4,7 +4,7 @@
   "--tmax",
   "4096",
   "--model",
-  "/home/rdpuser/Strata-data/models/nemochonk/NemoChonk-Nano-95B-A7B-Compact.strata",
+  "/home/rdpuser/Strata-data/models/nemochonk-chips/NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Ultra.strata",
   "--ctx",
   "1048576",
   "--vision",
@@ -19,11 +19,7 @@
   "1",
   "--peer-pool",
   "--conversation-cache-mib",
-  "32768",
-  "--cvec",
-  "/home/rdpuser/Strata-data/models/nemochonk/mistral5-nano-cvec-uncensored.ncb",
-  "--cvec-scale",
-  "0.7"
+  "32768"
  ],
  "cwd": "/home/rdpuser/.local/share/strata/components/control/0.1.87",
  "tokenizer": "/home/rdpuser/Strata-data/models/nemochonk/tokenizer-serve",
@@ -41,9 +37,9 @@
  "nemochonk_plan": {
   "tier": "hybrid",
   "tier_mode": "B",
-  "words": "the hot experts in video memory (11.9 of 42.2 GiB), the rest in RAM (41.4 GiB)",
-  "vram_use_gib": 20.92,
-  "ram_use_gib": 41.39,
+  "words": "CHiPS-Abliterated Ultra: hot experts in VRAM (peer-pool) + CPU/pinned-RAM expert tier",
+  "vram_use_gib": 20.35,
+  "ram_use_gib": 21.86,
   "ssd_gib": 0.0
  },
  "sampling": {
@@ -68,7 +64,7 @@
  ],
  "args_written": [
   "--model",
-  "/home/rdpuser/Strata-data/models/nemochonk/NemoChonk-Nano-95B-A7B-Compact.strata",
+  "/home/rdpuser/Strata-data/models/nemochonk-chips/NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Ultra.strata",
   "--ctx",
   "1048576",
   "--vision",
@@ -83,11 +79,7 @@
   "1",
   "--peer-pool",
   "--conversation-cache-mib",
-  "16384",
-  "--cvec",
-  "/home/rdpuser/Strata-data/models/nemochonk/mistral5-nano-cvec-uncensored.ncb",
-  "--cvec-scale",
-  "0.7"
+  "16384"
  ],
  "state_epoch": 1,
  "host": "192.168.5.168",

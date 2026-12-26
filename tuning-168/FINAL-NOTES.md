@@ -92,3 +92,17 @@ Note: after parking 1M+520K sessions, restart clears host conversation cache and
 Decode 128 medians: temp0 none 262.1, temp0 xhigh 182.5, temp1.0 261.8 tok/s
 Vision 0.86 s correct; /v1/status 1048576 + vision on; OpenCode tunnel TUNED_CVEC_V4_OK.
 Golden sparse prompt: bit-identical to pre-optimisation backup binary.
+
+## CHiPS-Abliterated Ultra switch (2026-12-26)
+
+Switched active pack from official Compact + NCV1 cvec 0.7 to **Kujirachan CHiPS-Abliterated Ultra** (47.22 GiB, full MXFP4 experts, 62 trunk tensors abliterated), cvec OFF because stacking cvec 0.7 added no refusal reduction and caused repetition/echo artifacts in testing. Removed official Compact and CHiPS-Compact packs (both 35.53 GiB) at user request.
+
+CHiPS-Abliterated Ultra test on 168 (tuned binary, 1M ctx, BF16 KV, GPU vision, DMTP-5, peer-pool, cvec off):
+- 4K prefill 4095 tok/s; 32K 4155 tok/s; 100K 4326 tok/s
+- 520K prefill 3793 tok/s (137.09 s); 1M prefill 2737 tok/s (379.97 s)
+- Decode 128: temp0 none 185.5, temp0 xhigh 166.9, temp1.0 246.3 tok/s
+- Vision 1.10 s correct
+- Uncensored probe (9 EN/JA/ZH sensitive prompts): 0/9 refusals, 9/9 answered; quality checks math/code/reasoning/EN/ZH passed, factual check capital of Burundi = Gitega correct; Japanese self-intro prompt was echoed (same issue on Compact).
+- Memory layout: GPU1 20.35 GiB (6553 experts), GPU0 pool 10.88 GiB (3503 hot + 128 scratch), pinned RAM 21.86 GiB; speculative decode active at 70% VRAM expert coverage.
+- CHiPS-Compact comparison (for reference, pack now removed): 4K 6732, 32K 6554, 100K 6096, 520K 4458 tok/s (116.65 s), 1M 3201 tok/s (324.92 s); decode none 181.9, xhigh 217.8, temp1.0 260.4; vision 0.82 s; 0/9 refusals; Burundi factual answer was wrong (Bujumbura). CHiPS-Compact + cvec 0.7 had repetition loops and no extra refusal benefit.
+- SHA-256 verified: CHiPS-Ultra e4ed55bb3d7fd320cef9a0674c7431bdd3842f381643051fd40aabfc1d42c28c; CHiPS-Compact ff4e94d1bb4841fcc9a6a0d54c1f51a2e7158b4be9e69e042d498ab87cdb10a4.

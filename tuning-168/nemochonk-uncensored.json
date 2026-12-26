@@ -60,7 +60,9 @@
   "1",
   "--peer-pool",
   "--conversation-cache-mib",
-  "16384"
+  "16384",
+  "--vram-gib",
+  "23.3"
  ],
  "args_written": [
   "--model",
@@ -92,7 +94,9 @@
   "NCX_SPEC_MTP": "1",
   "NCX_PRIMARY_RESERVE_MIB": "64",
   "NCX_PEER_RESERVE_MIB": "64",
-  "NCX_IDX_TILE": "128"
+  "NCX_IDX_TILE": "128",
+  "NCX_CPU_EXPERTS": "24",
+  "NCX_CPU_ADMIT": "2"
  },
  "engine_ready_s": 760
 }

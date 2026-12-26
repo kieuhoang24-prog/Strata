@@ -38,6 +38,7 @@ void set_expert_shapes(int w1r, int w2p, int int8);
 void set_grouped_prefill(bool on);
 void set_grouped_dp4a(int mode);
 void set_grouped_i8(int mode);  // sp-pp: 0 TF32 grouped experts, 1 / 2 INT8 mma grouped experts (ncx_expert_grouped_i8.inc)
+int expert_aq_pair_bytes();  // activation int8 scratch bytes per pair: 4096 for 1-plane, 8192 for 2-plane modes
 void ncx_s3_lut_init();  // fill the per-device S3_K decode LUT used by the expert kernels (call once per device at load)
 void set_grouped_f16(bool on);  // sp-pp-old: FP16 wmma grouped experts (sm_70 / sm_75)
 void set_bw_experts(bool on);  // sp-pp-bw: sm_120 block-scaled MXFP4 MMA experts for the grouped prefill path (no-op elsewhere)

@@ -1885,7 +1885,9 @@ void Engine::alloc_row_scratch(size_t T) {
                            (std::getenv("NCX_BW") && std::atoi(std::getenv("NCX_BW")) != 0);
     const bool i8_active = (acfg.grouped_i8 > 0) || (std::getenv("NCX_GROUPED_I8") && std::atoi(std::getenv("NCX_GROUPED_I8")) > 0);
 #if !defined(STRATA_USE_HIP)
-    const bool skip_xs_ha = pp_aliasing && !no_grp_env && !f16tc && !acfg.grouped_dp4a && acfg.grouped_prefill && (i8_active || bw_active);
+    // Ampere/Ada INT8 experts (grouped INT8 prefill + sm86 decode) never touch xs.h/xs.a: keep the 671 MB for hot experts.
+    const bool sm86_i8_only = !f16tc && !acfg.grouped_dp4a && !bw_active && acfg.grouped_prefill && acfg.grouped_i8 > 0 && acfg.expert_i8 >= 1;
+    const bool skip_xs_ha = sm86_i8_only || (pp_aliasing && !no_grp_env && !f16tc && !acfg.grouped_dp4a && acfg.grouped_prefill && (i8_active || bw_active));
 #else
     const bool skip_xs_ha = false;
 #endif

@@ -450,6 +450,7 @@ int g_expert_int8 = 0;      // int8 activations + dp4a expert kernels (arch tabl
 void set_grouped_dp4a(int mode) { g_grouped_dp4a = mode; }
 void set_grouped_prefill(bool on) { g_grouped_on = on ? 1 : 0; }
 void set_grouped_i8(int mode) { g_grouped_i8 = mode; }
+int expert_aq_pair_bytes() { return (g_expert_i8 >= 2 || g_grouped_i8 >= 2 || g_grouped_dp4a >= 2 || g_bw_on) ? 8192 : 4096; }
 void set_bw_experts(bool on) {
     g_bw_on = 0;
     if (!on) return;

@@ -501,12 +501,11 @@ bool PeerExperts::init(const Pack& pack, int dev0, const std::vector<int>& dev_p
         PCK(cudaMalloc(&p.d_wts, sz_wts_));
         PCK(cudaMalloc(&p.d_lat, sz_lat_));
         PCK(cudaMalloc(&p.d_psum, sz_psum_));
-        PCK(cudaMalloc(&p.xs.zp, (size_t)tmax * 768 * 4));
-        PCK(cudaMalloc(&p.xs.zh, (size_t)tmax * 768 * 4));
-        PCK(cudaMalloc(&p.xs.h, (size_t)tmax * 10 * 4096 * 4));
-        PCK(cudaMalloc(&p.xs.a, (size_t)tmax * 10 * 4096 * 4));
+        // xs.zp / xs.zh / xs.h / xs.a are legacy fields unused by the Ampere/Ada INT8 expert path
+        // (grouped INT8 prefill and sm86 decode use sc.z / sc.aq / sc.as / sc.y); skip the 1.7 GiB
+        // of VRAM so the peer card can keep that much more of the model resident.
         PCK(cudaMalloc(&p.xs.y, sz_y_));
-        PCK(cudaMalloc(&p.xs.aq, (size_t)tmax * 10 * 8192));
+        PCK(cudaMalloc(&p.xs.aq, (size_t)tmax * 10 * (size_t)expert_aq_pair_bytes()));
         PCK(cudaMalloc(&p.xs.as, (size_t)tmax * 10 * 32 * 4));
         (void)pool;
     }

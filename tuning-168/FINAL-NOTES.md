@@ -106,3 +106,33 @@ CHiPS-Abliterated Ultra test on 168 (tuned binary, 1M ctx, BF16 KV, GPU vision, 
 - Memory layout: GPU1 20.35 GiB (6553 experts), GPU0 pool 10.88 GiB (3503 hot + 128 scratch), pinned RAM 21.86 GiB; speculative decode active at 70% VRAM expert coverage.
 - CHiPS-Compact comparison (for reference, pack now removed): 4K 6732, 32K 6554, 100K 6096, 520K 4458 tok/s (116.65 s), 1M 3201 tok/s (324.92 s); decode none 181.9, xhigh 217.8, temp1.0 260.4; vision 0.82 s; 0/9 refusals; Burundi factual answer was wrong (Bujumbura). CHiPS-Compact + cvec 0.7 had repetition loops and no extra refusal benefit.
 - SHA-256 verified: CHiPS-Ultra e4ed55bb3d7fd320cef9a0674c7431bdd3842f381643051fd40aabfc1d42c28c; CHiPS-Compact ff4e94d1bb4841fcc9a6a0d54c1f51a2e7158b4be9e69e042d498ab87cdb10a4.
+
+
+## Max-VRAM + full-DMTP-5 tuning on 168 (2026-12-26)
+
+Active stack unchanged: CHiPS-Abliterated Ultra (cvec off), 1M context, BF16 KV, GPU vision, DMTP-5, peer-pool, tmax 4096, NCX_IDX_TILE=128.
+
+Config/prep:
+- comfyui-ltx.service and comfyui-ltx1.service stopped (idle; not enabled at boot) -> ~2.5 GiB VRAM reclaimed.
+- user_args --vram-gib 23.3 (manual override; server memory_args keeps it). Live GPU use: GPU0 23828/24127 MiB (297 free), GPU1 24099/24127 (26 free).
+- DMTP-5 auto-selects all 512 experts (939 MiB, top_k=10) when the cap is >=22 GiB (was 64 experts, top_k=6, 204 MiB).
+- env NCX_CPU_EXPERTS=24, NCX_CPU_ADMIT=2 (promotion after 2 misses).
+- ncx_peer.cu: skip legacy unused p.xs.zp/zh/h/a allocations (~1.7 GiB) on the peer GPU; xs.aq allocated as tmax*10*expert_aq_pair_bytes() (4096 for 1-plane INT8 instead of 8192). ncx_kernels.hpp/cu add expert_aq_pair_bytes(). ncx_main.cu: skip xs.h/xs.a scratch on the Ampere INT8 path (grouped_i8>0, expert_i8>=1, no dp4a/bw/f16tc) to save 671 MB on GPU0.
+- Layout before: GPU1 20.35 GiB (6553 experts) + GPU0 pool 10.88 GiB (3503 hot + 128 scratch) + pinned 21.86 GiB, 70% VRAM experts.
+  Layout after: GPU1 22.92 GiB (7389 experts) + GPU0 pool 13.29 GiB (4425 hot + 128 scratch) + pinned 19.29 GiB, 82% VRAM experts.
+
+Measured (same binary, fresh service):
+- 4K 5139 tok/s (best; 4937-5139), 32K 5128 (best; 4692-5128), 100K 5004 (20.0 s).
+- 520K ~141-144 s (3620-3690 tok/s); 1M prefill 380 s, full 1272-token temp1 high generation 402 s, finish stop, coherent 5-step answer, unique_ratio 0.938, max 8-gram repeat 1.
+- Decode medians (200-number prompt, 5 runs): none-t0 218.3, none-t1 218.7, high-t1 164.6 tok/s.
+- Vision 1.07 s correct (blue square, red circle, yellow triangle, STRATA 95B).
+- Quality: 17*23=391, Burundi=Gitega, fib correct, bat-and-ball $0.05, EN/JA/ZH OK. Refusal probe 0/9 refused, 9/9 answered.
+- OpenCode via tunnel returned TUNED_MAX_OK. .56 Compact healthy HTTP 200, untouched.
+
+Tested and rejected:
+- NCX_PEER_PP=1 super-batch (8K S=2): slows 32K (3845 vs ~4130 tok/s) because it evicts hot slots (needs NCX_PP_LM_MAX; default serve_super_cap clamps to 4K so it silently does nothing without it).
+- tmax 8192 with a serve patch allowing 8K chunks (works with --vram-gib1 23.5 to leave GPU1 g_zq headroom): short prefill worse (4K 3934, 32K 4834), 520K 141 s (~same as tmax 4096); rejected.
+- vram cap 23.0 vs 23.3: 23.3 adds ~110 pool slots (4425 vs 4315) and leaves 297 MiB free; kept 23.3.
+- CPU threads 16 vs 24 vs default 12: small/noisy; 24+admit2 kept.
+
+Backup of pre-tuning binary/config/unit: /home/rdpuser/Strata-backup/nemochonk-tuning-max-20261226/

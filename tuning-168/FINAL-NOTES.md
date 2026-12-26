@@ -150,3 +150,11 @@ Backup of pre-tuning binary/config/unit: /home/rdpuser/Strata-backup/nemochonk-t
 - Rejected: tmax8192 with lazy vision (pool 4755, 4K 5277 vs 5779, 32K 5604 vs 5616-5669, 520K 131.5 vs 136.8, only +4% long for -9% short; GPU1 needed --vram-gib1 23.4); tmax6144 nonlazy 137.0s vs 143.6; pre-lazy t8k 133.5 vs143.6.
 - Correctness on live binary: math/Burundi/fib/batball/EN/JA/ZH correct; vision small correct; refusal 0/9 refused 9/9 answered; OpenCode smoke LAZY_VISION_OK and final smoke after 1M AFTER_1M_OK.
 - Backup: /home/rdpuser/Strata-backup/nemochonk-lazy-vision-20261226/
+
+
+## Final pass: NCX_IDX_TILE=64 + hot-DMTP check (2026-12-26)
+
+- NCX_IDX_TILE=64: indexer score scratch 128*1M*4 = 512 MiB -> 256 MiB; plan scratch 2.81 -> 2.56 GiB; GPU0 pool 5203 -> 5296 hot +128 scratch (15.64 GiB), still 7389 GPU1 experts + 19.29 GiB pinned = 83.0%? (5296+7389=12685/14336=88.5%).
+- Live final measured: 4K 5931 tok/s (0.678 s), 32K 5708 (5.61 s), 100K 5452 (18.35 s), 520K 135.51 s; decode count prompt none-t0 209.8, xhigh 216.5, temp1 225.1; OpenCode smoke FINAL_IDX64_OK; vision 1.30 s correct.
+- Tested NCX_MTP_HOT_EXPERTS=128 (full 512 topk6 baseline): frees ~0.6 GiB -> pool 5468 hot, but realistic decode code 175.7->167.3 (-5%), reasoning 207.1->182.5 (-12%), story 121.5->131.4 (+8%); kept full512 for stronger high-effort/coding decode. hot256 fails to load (24 MiB cudaMalloc OOM because mtp_gib_plan reserves 0.36 GiB for non-full hot counts; skipped).
+- Backup dir before final pass remains nemochonk-lazy-vision-20261226; config in tuning-168 matches live.

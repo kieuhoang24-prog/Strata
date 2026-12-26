@@ -16,18 +16,19 @@ Model packs used on 168 (not stored in git):
 - `/home/rdpuser/Strata-data/models/nemochonk/tokenizer-serve`
 
 Current measured performance after the 2026-12-26 max-VRAM + lazy-vision + decode tuning (CHiPS-Ultra, 1M context, BF16 KV, GPU vision, full DMTP-5, cvec off):
-- 4K prefill: 5779-5791 tok/s (~0.71 s)
-- 32K prefill: 5616-5669 tok/s (~5.68 s)
-- 100K prefill: 5374 tok/s (18.7 s)
-- 520K prefill: 136.75 s (~3803 tok/s)
+- 4K prefill: 5931 tok/s (~0.68 s)
+- 32K prefill: 5708 tok/s (~5.61 s)
+- 100K prefill: 5452 tok/s (18.3 s)
+- 520K prefill: 135.51 s (~3838 tok/s)
 - 1M: ~364 s prefill (380 s full request incl. 877-token generation), coherent, finish stop
 - Decode with NCX_MTP_TOPK=6 (realistic prompts): code 175.7 tok/s (was 158.8, +11%), math reasoning high 207.1 tok/s (was 178.0, +16%), story temp1 121.5 tok/s (was 121.6)
 - Vision: lazy GPU weights staged per image request, small image 1.34 s, correct shapes/text (blue square, red circle, yellow triangle, "STRATA 95B"); 1080p/1540 tests correct
 - Uncensored probe: 0/9 refusals, 9/9 answered; factual Burundi=Gitega correct; OpenCode tunnel LAZY_VISION_OK
-- Expert layout: GPU1 22.92 GiB (7389 experts) + GPU0 pool 15.39 GiB (5203 hot + 128 scratch) + pinned RAM 19.29 GiB; 88% VRAM expert coverage; 512/512 DMTP-5 experts loaded (top_k=6)
+- Expert layout: GPU1 22.92 GiB (7389 experts) + GPU0 pool 15.64 GiB (5296 hot + 128 scratch) + pinned RAM 19.29 GiB; 88.7% VRAM expert coverage; 512/512 DMTP-5 experts loaded (top_k=6); NCX_IDX_TILE=64 (scratch 2.81->2.56 GiB, pool +93 slots)
 - Conversation cache: 1M park 10.5 GiB in 2.51 s; elastic pool refill restores evicted hot experts from RAM after long context/vision
 
 Max-tuning changes (2026-12-26):
+- NCX_IDX_TILE=64: halves DSA indexer score scratch (512->256 MiB), pool 5203->5296 hot (+93 slots); 4K 5779->5931, 32K 5616->5708, 100K 5374->5452 tok/s; 520K 136.75->135.51 s.
 - Lazy GPU vision weights (NCXV_LAZY_GPU=1): the Vision pack is validated and mapped, GPU weights are uploaded only inside image encode and freed after the image batch; hot pool shrinks on demand and is restored+refilled (882 experts in live test). This adds ~778 hot slots (pool 4425 -> 5203) and ~10-12% prefill while keeping GPU vision.
 - NCX_MTP_TOPK=6 with full 512-expert DMTP-5: 10-16% faster decode on realistic prompts, lossless spec decode unchanged.
 - xs.zp/xs.zh skipped on the Ampere INT8 path; restore_hot_pool_after_kv now refills evicted hot experts from pinned RAM.

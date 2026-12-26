@@ -164,3 +164,13 @@ Backup of pre-tuning binary/config/unit: /home/rdpuser/Strata-backup/nemochonk-t
 
 - Realistic prompt medians (live, full 512 DMTP-5): topk4 code 201.4 tok/s, reasoning-high 211.7, story temp1 133.9 vs topk6 175.7/207.1/121.5. topk3 169.0/205.6/134.9, topk2 182.3/197.4/129.5, topk1 169.6/189.9/121.6, topk5 156.5/205.4/133.0, topk8 earlier 175.7? no 158.8/178/121.6 baseline topk10. dcut0.20/0.30 and router_mode=1 lost to topk6 baseline; topk4 is the final choice.
 - Live final: DMTP-5 512/512 experts top_k=4, pool 5296 hot + 128 scratch, GPU1 7389 experts, 88.5% coverage; vision lazy 1.31 s correct; quality/refusal 0/9; OpenCode smoke TOPK4_OK.
+
+
+## Prefill overlap (shortcut_overlap + peer prefill) 2026-12-26
+
+- Enabled NCX_OVERLAP=1 (acfg.shortcut_overlap on Ampere; makes mixer/expert scratch unaliased, pool 5296->5237 hot) and new env NCX_PF_OVERLAP=1.
+- ncx_main.cu run_layer: ov now also true for T>8 && peer && !tier.full && NCX_PF_OVERLAP; shared_early_done branch now does peer->finish + routed norm/up before wide_write (previously skipped for peer). Prefill flow: shortcut/router/latent; mixer+shared early on st2 behind ev_fork; router gate/topk + latent on st; peer dispatch on GPU1; run_moe_pool copies missing experts on stc + local expert kernels on st; wait ev_join; peer finish; norm/up; wide write.
+- Deterministic correctness: bench_chips_quality on test server outputs 8/8 text prompts + vision bit-identical to baseline k4-live (math, Burundi, fib, sky, ja, zh, batball, think_batball). Live final quality/refusal/vision/OpenCode all pass (PREFILL_OVERLAP_OK, refusal 0/9).
+- Measured live final: 4K 6473 tok/s (0.621 s), 32K 6171 (5.19 s), 100K 5746 (17.41 s), 520K 124.1 s (~4190 tok/s), 1M 1040066 tokens: prefill ~350 s, 689 tokens decode 10.4 s, total 360.68 s, coherent finish stop. Decode realistic unchanged (test server topk4: code203.0, reason212.5, story129.7).
+- Rejected: NCX_PF_GRP=16/24/32 smaller copy groups (no gain); 4K/32K/100K equal within noise, 4K slightly worse.
+- Backup before this pass: /home/rdpuser/Strata-backup/nemochonk-prefill-overlap-20261226/

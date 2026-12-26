@@ -98,7 +98,9 @@
   "NCX_CPU_EXPERTS": "24",
   "NCX_CPU_ADMIT": "2",
   "NCXV_LAZY_GPU": "1",
-  "NCX_MTP_TOPK": "4"
+  "NCX_MTP_TOPK": "4",
+  "NCX_OVERLAP": "1",
+  "NCX_PF_OVERLAP": "1"
  },
  "engine_ready_s": 760
 }

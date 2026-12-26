@@ -4256,7 +4256,10 @@ void Engine::forward(const int* ids, int T) {
         ffn_in_ready = false;
         // nc-fastmtp: the routed experts read the PRE-mixer residual (ShortcutMoE), so a decode window runs the mixer on a second stream
         // beside the router / host id round trip / experts / up projection (BW-big entry of the arch table; NCX_OVERLAP=0 turns it off)
-        const bool ov = l.ffn == 2 && l.mixer && acfg.shortcut_overlap && st2 && T <= 8 && !prof && !sub_cb && !peer && ((!tier.full && !direct_pin_ok) || overlap_in_graphs);
+        static const bool pf_ov_env = std::getenv("NCX_PF_OVERLAP") && std::atoi(std::getenv("NCX_PF_OVERLAP")) != 0;
+        const bool ov = l.ffn == 2 && l.mixer && acfg.shortcut_overlap && st2 && !prof && !sub_cb &&
+                        ((T <= 8 && !peer && ((!tier.full && !direct_pin_ok) || overlap_in_graphs)) ||
+                         (T > 8 && peer && !tier.full && pf_ov_env));
         const bool defer_pool = l.ffn == 2 && !tier.full && !direct_pin_ok && pool_overlap && !ov && (T <= 8 || (pp_defer && pp_cls_ok("NCX_PP_DEFER") && (std::getenv("NCX_PP_DEFER") || (double)arch.vram_bytes >= 7.5 * 1073741824.0))) && taps_dir.empty() && !sub_cb && !peer;
         const bool spec_tail = spec_on && ov && !tier.full && !direct_pin_ok && early_on && d_tab_all && taps_dir.empty();
         const bool fuse_mix_ffn = use_wstep && l.mixer != 0 && ((ov && sh_early_on) || (!ov && (l.ffn == 1 || l.ffn == 2)));
@@ -4436,6 +4439,11 @@ void Engine::forward(const int* ids, int T) {
                 l.cvec_project(d_streams, T, R, st);
             }
         } else if (l.ffn == 2 && sh_early_done) {
+            if (peer) {
+                peer->finish(l.moe_slot, T, d_topk_ids, d_topk_wts, xs, d_zroute, st);
+                nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, T, LAT, EPS, st);
+                bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
+            }
             if (use_wstep) pw = {d_routed_out, d_shared_out, l.f_write, l.f_ret};
             else { nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, false); l.cvec_project(d_streams, T, R, st); }
             hts(3);

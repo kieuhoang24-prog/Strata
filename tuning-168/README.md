@@ -16,18 +16,19 @@ Model packs used on 168 (not stored in git):
 - `/home/rdpuser/Strata-data/models/nemochonk/tokenizer-serve`
 
 Current measured performance after the 2026-12-26 max-VRAM + lazy-vision + decode tuning (CHiPS-Ultra, 1M context, BF16 KV, GPU vision, full DMTP-5, cvec off):
-- 4K prefill: 5931 tok/s (~0.68 s)
-- 32K prefill: 5708 tok/s (~5.61 s)
-- 100K prefill: 5452 tok/s (18.3 s)
-- 520K prefill: 135.51 s (~3838 tok/s)
-- 1M: ~364 s prefill (380 s full request incl. 877-token generation), coherent, finish stop
+- 4K prefill: 6473 tok/s (~0.62 s)
+- 32K prefill: 6171 tok/s (~5.19 s)
+- 100K prefill: 5746 tok/s (17.4 s)
+- 520K prefill: 124.1 s (~4190 tok/s)
+- 1M: ~350 s prefill (360.7 s full request incl. 689-token generation), coherent, finish stop
 - Decode with NCX_MTP_TOPK=4 (realistic prompts, live): code 201.4 tok/s (topk6 175.7, +15%), math reasoning high 211.7 tok/s (topk6 207.1, +2%), story temp1 133.9 tok/s (topk6 121.5, +10%)
 - Vision: lazy GPU weights staged per image request, small image 1.34 s, correct shapes/text (blue square, red circle, yellow triangle, "STRATA 95B"); 1080p/1540 tests correct
 - Uncensored probe: 0/9 refusals, 9/9 answered; factual Burundi=Gitega correct; OpenCode tunnel LAZY_VISION_OK
-- Expert layout: GPU1 22.92 GiB (7389 experts) + GPU0 pool 15.64 GiB (5296 hot + 128 scratch) + pinned RAM 19.29 GiB; 88.7% VRAM expert coverage; 512/512 DMTP-5 experts loaded (top_k=4); NCX_IDX_TILE=64 (scratch 2.81->2.56 GiB, pool +93 slots)
+- Expert layout: GPU1 22.92 GiB (7389 experts) + GPU0 pool 15.48 GiB (5237 hot + 128 scratch) + pinned RAM 19.29 GiB; 88.0% VRAM expert coverage; 512/512 DMTP-5 experts loaded (top_k=4); NCX_IDX_TILE=64; NCX_OVERLAP=1 + NCX_PF_OVERLAP=1 (mixer+shared on stream 2 overlap expert copies/compute in prefill)
 - Conversation cache: 1M park 10.5 GiB in 2.51 s; elastic pool refill restores evicted hot experts from RAM after long context/vision
 
 Max-tuning changes (2026-12-26):
+- Prefill overlap (NCX_OVERLAP=1 + NCX_PF_OVERLAP=1): peer-pool prefill now runs the mixer + shared expert on stream 2 while shortcut/router/GPU1 dispatch/expert copies and compute run on stream 1; router/ids/peer finish joined at wide write. Exact deterministic outputs unchanged (8/8 quality prompts bit-identical, vision identical). Gains: 4K 5931->6473 (+9%), 32K 5708->6171 (+8%), 100K 5452->5746 (+5%), 520K 135.5->124.1 s (+9%), 1M full 380->360.7 s. Pool 5296->5237 hot (-59 slots) because mixer/expert scratch must be unaliased for overlap.
 - NCX_IDX_TILE=64: halves DSA indexer score scratch (512->256 MiB), pool 5203->5296 hot (+93 slots); 4K 5779->5931, 32K 5616->5708, 100K 5374->5452 tok/s; 520K 136.75->135.51 s.
 - Lazy GPU vision weights (NCXV_LAZY_GPU=1): the Vision pack is validated and mapped, GPU weights are uploaded only inside image encode and freed after the image batch; hot pool shrinks on demand and is restored+refilled (882 experts in live test). This adds ~778 hot slots (pool 4425 -> 5203) and ~10-12% prefill while keeping GPU vision.
 - NCX_MTP_TOPK=4 with full 512-expert DMTP-5: 10-15% faster decode on realistic prompts, lossless spec decode unchanged.

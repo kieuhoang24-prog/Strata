@@ -2,12 +2,11 @@
 
 Machine: 168 (`192.168.5.168`, 2x RTX 3090 24 GB, hostname 3090Fe), Strata branch `tune-168`.
 
-Current active stack: **NemoChonk Nano 95B A7B + Kujirachan CHiPS-Abliterated Ultra** (weight-level uncensored, cvec disabled), with all local tuning preserved.
+Current active stack: **NemoChonk Nano 95B A7B + Kujirachan CHiPS-Abliterated Ultra** (weight-level uncensored, no cvec), with all local tuning preserved.
 
 Files:
 - `nemochonk-uncensored.json` - live engine/Control launch config (CHiPS-Abliterated Ultra, 1M context, BF16 KV, GPU vision, DMTP-5, peer-pool, no cvec, tmax 4096, NCX_IDX_TILE=128)
 - `start-nemochonk-uncensored.sh` / `stop-nemochonk-uncensored.sh` - local helpers
-- `mistral5-nano-cvec-uncensored.ncb` - legacy NCV1 cvec file retained for reference; NOT used by current config
 - `FINAL-NOTES.md` - full tuning notes, CHiPS test results, rejected experiments, and benchmark results
 
 Model packs used on 168 (not stored in git):

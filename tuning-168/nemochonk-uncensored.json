@@ -98,7 +98,7 @@
   "NCX_CPU_EXPERTS": "24",
   "NCX_CPU_ADMIT": "2",
   "NCXV_LAZY_GPU": "1",
-  "NCX_MTP_TOPK": "6"
+  "NCX_MTP_TOPK": "4"
  },
  "engine_ready_s": 760
 }

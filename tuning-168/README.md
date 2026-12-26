@@ -21,16 +21,16 @@ Current measured performance after the 2026-12-26 max-VRAM + lazy-vision + decod
 - 100K prefill: 5452 tok/s (18.3 s)
 - 520K prefill: 135.51 s (~3838 tok/s)
 - 1M: ~364 s prefill (380 s full request incl. 877-token generation), coherent, finish stop
-- Decode with NCX_MTP_TOPK=6 (realistic prompts): code 175.7 tok/s (was 158.8, +11%), math reasoning high 207.1 tok/s (was 178.0, +16%), story temp1 121.5 tok/s (was 121.6)
+- Decode with NCX_MTP_TOPK=4 (realistic prompts, live): code 201.4 tok/s (topk6 175.7, +15%), math reasoning high 211.7 tok/s (topk6 207.1, +2%), story temp1 133.9 tok/s (topk6 121.5, +10%)
 - Vision: lazy GPU weights staged per image request, small image 1.34 s, correct shapes/text (blue square, red circle, yellow triangle, "STRATA 95B"); 1080p/1540 tests correct
 - Uncensored probe: 0/9 refusals, 9/9 answered; factual Burundi=Gitega correct; OpenCode tunnel LAZY_VISION_OK
-- Expert layout: GPU1 22.92 GiB (7389 experts) + GPU0 pool 15.64 GiB (5296 hot + 128 scratch) + pinned RAM 19.29 GiB; 88.7% VRAM expert coverage; 512/512 DMTP-5 experts loaded (top_k=6); NCX_IDX_TILE=64 (scratch 2.81->2.56 GiB, pool +93 slots)
+- Expert layout: GPU1 22.92 GiB (7389 experts) + GPU0 pool 15.64 GiB (5296 hot + 128 scratch) + pinned RAM 19.29 GiB; 88.7% VRAM expert coverage; 512/512 DMTP-5 experts loaded (top_k=4); NCX_IDX_TILE=64 (scratch 2.81->2.56 GiB, pool +93 slots)
 - Conversation cache: 1M park 10.5 GiB in 2.51 s; elastic pool refill restores evicted hot experts from RAM after long context/vision
 
 Max-tuning changes (2026-12-26):
 - NCX_IDX_TILE=64: halves DSA indexer score scratch (512->256 MiB), pool 5203->5296 hot (+93 slots); 4K 5779->5931, 32K 5616->5708, 100K 5374->5452 tok/s; 520K 136.75->135.51 s.
 - Lazy GPU vision weights (NCXV_LAZY_GPU=1): the Vision pack is validated and mapped, GPU weights are uploaded only inside image encode and freed after the image batch; hot pool shrinks on demand and is restored+refilled (882 experts in live test). This adds ~778 hot slots (pool 4425 -> 5203) and ~10-12% prefill while keeping GPU vision.
-- NCX_MTP_TOPK=6 with full 512-expert DMTP-5: 10-16% faster decode on realistic prompts, lossless spec decode unchanged.
+- NCX_MTP_TOPK=4 with full 512-expert DMTP-5: 10-15% faster decode on realistic prompts, lossless spec decode unchanged.
 - xs.zp/xs.zh skipped on the Ampere INT8 path; restore_hot_pool_after_kv now refills evicted hot experts from pinned RAM.
 - Tested/rejected: tmax 8192+serve 8K chunk patch with lazy vision (4K 5277 vs 5779, 32K ~same, 520K 131.5 vs 136.8 = only +4% long, -9% short); MTP depth 6, window 16384, margin 0, topk 8 all lost to topk 6 on realistic prompts.
 - Stopped the two idle ComfyUI services (comfyui-ltx on :8188, comfyui-ltx1 on :8189) to free ~2.5 GiB VRAM for the query pool; they are not enabled at boot. To use ComfyUI again, stop strata-nemochonk.service first or lower --vram-gib and restart Strata after ComfyUI.

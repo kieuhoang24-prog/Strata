@@ -158,3 +158,9 @@ Backup of pre-tuning binary/config/unit: /home/rdpuser/Strata-backup/nemochonk-t
 - Live final measured: 4K 5931 tok/s (0.678 s), 32K 5708 (5.61 s), 100K 5452 (18.35 s), 520K 135.51 s; decode count prompt none-t0 209.8, xhigh 216.5, temp1 225.1; OpenCode smoke FINAL_IDX64_OK; vision 1.30 s correct.
 - Tested NCX_MTP_HOT_EXPERTS=128 (full 512 topk6 baseline): frees ~0.6 GiB -> pool 5468 hot, but realistic decode code 175.7->167.3 (-5%), reasoning 207.1->182.5 (-12%), story 121.5->131.4 (+8%); kept full512 for stronger high-effort/coding decode. hot256 fails to load (24 MiB cudaMalloc OOM because mtp_gib_plan reserves 0.36 GiB for non-full hot counts; skipped).
 - Backup dir before final pass remains nemochonk-lazy-vision-20261226; config in tuning-168 matches live.
+
+
+## Last decode pass: NCX_MTP_TOPK=4 (2026-12-26)
+
+- Realistic prompt medians (live, full 512 DMTP-5): topk4 code 201.4 tok/s, reasoning-high 211.7, story temp1 133.9 vs topk6 175.7/207.1/121.5. topk3 169.0/205.6/134.9, topk2 182.3/197.4/129.5, topk1 169.6/189.9/121.6, topk5 156.5/205.4/133.0, topk8 earlier 175.7? no 158.8/178/121.6 baseline topk10. dcut0.20/0.30 and router_mode=1 lost to topk6 baseline; topk4 is the final choice.
+- Live final: DMTP-5 512/512 experts top_k=4, pool 5296 hot + 128 scratch, GPU1 7389 experts, 88.5% coverage; vision lazy 1.31 s correct; quality/refusal 0/9; OpenCode smoke TOPK4_OK.
